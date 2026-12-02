@@ -1,17 +1,17 @@
 # SizzleLog — BBQ Business Management System 
 
-**SizzleLog** is a Streamlit-based point-of-sale (POS) and daily operations management web app designed for a barbecue business, backed by **Supabase** for authentication and database storage. It supports role-based access for **Owners** and **Cashiers** with a custom wine/coral frosted-glass dashboard theme.
+**SizzleLog** is a Streamlit-based point-of-sale (POS) and daily operations management web app designed for a barbecue business, backed by **Supabase** for authentication and database storage. It supports role-based access for **Owners** and **Helpers** with a red dashboard theme.
 
 ---
 
 ## Features
 
 ### Authentication & Role-Based Access
-* **Supabase Auth Login**: Sign in with email and password against a frosted-glass login screen.
+* **Supabase Auth Login**: Sign in with email and password.
 * **Profile & Active Status Check**: Verifies the signed-in user exists in `app_user` and has `is_active` enabled.
-* **Owner vs. Cashier Navigation**:
+* **Owner vs. Helper Navigation**:
   * **Owner**: Accesses **Overview**, **Prepare Stock**, **Sales** (Sales Breakdown + Sales Counter toggle), **Close Stock**, **Expenses**, **Products**, and **Users**.
-  * **Cashier**: Accesses **Sales Counter** and **My Transactions**.
+  * **Helper**: Accesses **Sales Counter** and **My Transactions**.
 
 ### Daily Routine & Operations
 * **Overview Dashboard**:
@@ -32,8 +32,8 @@
   * Log new expenses with category, cost (`₱`), date, and optional notes; view a category reference guide; filter the expense log; inspect spending share by category; and delete mistaken entries (owner).
 * **Products & User Management (Owner)**:
   * **Products**: Add, search, filter, edit, or safely delete (only if never prepared) products and reference leftover figures.
-  * **Users**: View `app_user` profiles, link existing Supabase Auth user UUIDs with a role (`cashier` or `owner`), toggle account active status, or remove unused profiles.
-* **My Transactions (Cashier)**:
+  * **Users**: View `app_user` profiles, link existing Supabase Auth user UUIDs with a role (`helper` or `owner`), toggle account active status, or remove unused profiles.
+* **My Transactions (Helper)**:
   * View personal recorded sales history and expand individual receipts for item-level totals.
 
 ---
