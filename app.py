@@ -1519,31 +1519,18 @@ elif selected_page == "Sales":
                         ]
                         change = float(cash_received) - cart_total
 
-                        sale_rows = db.table("sales").insert({
-                            "recorded_by": user["user_id"],
-                            "payment_method": "Cash",
-                            "notes": f"Cash received: {money(cash_received)}; Change: {money(change)}",
-                        }).execute().data or []
-                        if not sale_rows:
-                            raise RuntimeError("The sale was not saved. Try again.")
-                        sale_id = int(sale_rows[0]["sale_id"])
-
-                        try:
-                            db.table("sale_items").insert([
-                                {
-                                    "sale_id": sale_id, "preparation_id": int(pid),
-                                    "quantity_sold": int(i["quantity"]),
-                                    "unit_price": float(i["unit_price"]),
-                                }
+                                                res = db.rpc("create_sale", {
+                            "p_notes": f"Cash received: {money(cash_received)}; Change: {money(change)}",
+                            "p_items": [
+                                {"preparation_id": int(pid),
+                                 "quantity_sold": int(i["quantity"]),
+                                 "unit_price": float(i["unit_price"])}
                                 for pid, i in cart.items()
-                            ]).execute()
-                        except Exception:
-                            # Don't leave an empty receipt behind.
-                            try:
-                                db.table("sales").delete().eq("sale_id", sale_id).execute()
-                            except Exception:
-                                pass
-                            raise
+                            ],
+                        }).execute()
+                        if res.data is None:
+                            raise RuntimeError("The sale was not saved. Try again.")
+                        sale_id = int(res.data)
 
                         st.session_state["last_receipt"] = {
                             "sale_id": sale_id,
