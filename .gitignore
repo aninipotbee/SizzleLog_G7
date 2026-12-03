@@ -8,8 +8,7 @@
 venv/
 __pycache__/
 
-# Streamlit
-.streamlit/
+.streamlit/secrets.toml
 
 # Supabase temporary files
 supabase/.temp/
