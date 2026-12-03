@@ -1,25 +1,30 @@
 import os
+import re
+import io
+import csv
+import math
+import uuid
 import html
-import functools
 import base64
-from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+import functools
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from supabase import create_client
 
 
 # =========================================================
 # SIZZLELOG - BBQ BUSINESS MANAGEMENT SYSTEM
-# Existing Supabase tables are used. No tables are created.
+# Uses the existing Supabase tables. No tables are created or changed.
 # =========================================================
 
 load_dotenv(override=True)
 
 st.set_page_config(
-    page_title="SizzleLog | BBQ Business Management",
+    page_title="SizzleLog",
     page_icon=next(
         (p for p in ("assets/logo.png", "assets/logo.ico") if Path(p).exists()),
         "🔥",
@@ -28,51 +33,32 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# Set to False to hide the "link a login to a profile" form on the Users page.
+# Logins are created in the Supabase dashboard; this form only links an existing
+# login to a SizzleLog profile (role + active status). Without it a new login
+# cannot sign in.
+SHOW_PROFILE_LINK = True
 
-@functools.lru_cache(maxsize=None)
-def _img_css_url(path_str, mime="image/jpeg"):
-    p = Path(path_str)
-    if not p.exists():
-        return "none"
-    encoded = base64.b64encode(p.read_bytes()).decode("utf-8")
-    return f'url("data:{mime};base64,{encoded}")'
+# The stand closes late. Anything recorded before 4:00 AM still belongs to the
+# evening that started the day before.
+BUSINESS_DAY_START_HOUR = 4
+OPENING_HOUR = 18
 
 
 @st.cache_resource(show_spinner=False)
 def _build_css(file_path, mtime):
-    """Read + assemble the stylesheet once (re-built only when style.css changes)."""
     with open(file_path, "r", encoding="utf-8") as file:
-        css = file.read()
-    return f"<style>{css}</style>"
+        return f"<style>{file.read()}</style>"
 
 
 def load_css(file_path):
-    css_html = _build_css(file_path, os.path.getmtime(file_path))
-    if "import streamlit" in css_html:
-        st.error(f"{file_path} has Python code in it. Replace it with the real style.css file.")
-        st.stop()
-    st.markdown(css_html, unsafe_allow_html=True)
-
-
-PANEL_CSS = """
-<style>
-.block-container {
-    max-width: 1280px !important;
-    padding: 2rem 2.4rem 3.2rem !important;
-}
-@media (max-width: 640px) {
-    .block-container { padding: 1.4rem 1rem 2.4rem !important; }
-}
-</style>
-"""
+    st.markdown(_build_css(file_path, os.path.getmtime(file_path)), unsafe_allow_html=True)
 
 
 load_css("assets/style.css")
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-
-# ------------------------- CONNECTION -------------------------
 
 if not SUPABASE_URL or not SUPABASE_KEY:
     st.error("Supabase credentials are missing. Check SUPABASE_URL and SUPABASE_KEY in your .env file.")
@@ -85,13 +71,15 @@ except Exception as exc:
     st.stop()
 
 
-# ------------------------- HELPERS -------------------------
+# ------------------------- SMALL HELPERS -------------------------
 
 def money(value):
     try:
-        return f"₱{float(value or 0):,.2f}"
+        amount = float(value or 0)
     except (ValueError, TypeError):
-        return "₱0.00"
+        amount = 0.0
+    sign = "-" if amount < -0.005 else ""
+    return f"{sign}₱{abs(amount):,.2f}"
 
 
 def as_float(value):
@@ -101,7 +89,75 @@ def as_float(value):
         return 0.0
 
 
-CACHE_TTL = 10
+def pieces(n):
+    n = int(n)
+    return f"{n:,} piece" + ("" if n == 1 else "s")
+
+
+def friendly_error(exc):
+    """Turn a database/network error into a message the family can act on."""
+    text = str(exc)
+    low = text.lower()
+    if "jwt" in low and "expired" in low:
+        return "Your session expired. Log out and sign in again."
+    if any(w in low for w in ("connecterror", "getaddrinfo", "timed out", "timeout", "network", "connection")):
+        return "Can't reach the database. Check the internet connection and try again."
+    if "row-level security" in low or "42501" in low:
+        return "The database refused this change (security policy). Ask the owner to check the Supabase policies."
+    return text
+
+
+def parse_timestamp(value):
+    """ISO timestamp text -> local naive datetime (or None)."""
+    if not value:
+        return None
+    text = str(value).replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            parsed = datetime.fromisoformat(text[:19])
+        except ValueError:
+            return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def fmt_time(value):
+    stamp = value if isinstance(value, datetime) else parse_timestamp(value)
+    return stamp.strftime("%I:%M %p").lstrip("0") if stamp else ""
+
+
+def business_today():
+    return (datetime.now() - timedelta(hours=BUSINESS_DAY_START_HOUR)).date()
+
+
+def business_day_of(value):
+    stamp = parse_timestamp(value)
+    return (stamp - timedelta(hours=BUSINESS_DAY_START_HOUR)).date() if stamp else None
+
+
+def _bound_iso(day):
+    """Start of a business day as a timezone-aware ISO string (for database filters)."""
+    return datetime.combine(day, dtime(BUSINESS_DAY_START_HOUR)).astimezone().isoformat()
+
+
+def short_date(day):
+    return f"{day:%b} {day.day}, {day.year}"
+
+# ------------------------- DATABASE ACCESS -------------------------
+
+CACHE_TTL = 5
+PAGE_SIZE = 1000   # Supabase returns at most 1000 rows per request
+IN_CHUNK = 150
+
+TABLE_ORDER = {
+    "sales": "sale_id", "sale_items": "sale_item_id", "preparations": "preparation_id",
+    "leftovers": "leftover_id", "expenses": "expense_id", "products": "product_id",
+    "item_categories": "category_id", "expense_categories": "expense_category_id",
+    "app_user": "user_id",
+}
 
 
 class _TrackedQuery:
@@ -122,7 +178,7 @@ class _TrackedQuery:
             def run(*args, **kwargs):
                 result = attr(*args, **kwargs)
                 if self._writes:
-                    _cached_select.clear()
+                    _cached_fetch.clear()
                 return result
             return run
 
@@ -155,24 +211,68 @@ def get_db():
     return _TrackedClient(client)
 
 
+def _fetch(table, columns, eq, in_col, in_vals, gte, lt):
+    """Read every matching row (all pages), optionally filtered on the server."""
+    chunks = [None]
+    if in_col:
+        values = list(in_vals)
+        if not values:
+            return []
+        chunks = [values[i:i + IN_CHUNK] for i in range(0, len(values), IN_CHUNK)]
+    order_col = TABLE_ORDER.get(table)
+    rows = []
+    for chunk in chunks:
+        start = 0
+        while True:
+            q = get_db().table(table).select(columns)
+            for key, value in eq:
+                q = q.eq(key, value)
+            if in_col:
+                q = q.in_(in_col, chunk)
+            for key, value in gte:
+                q = q.gte(key, value)
+            for key, value in lt:
+                q = q.lt(key, value)
+            if order_col:
+                q = q.order(order_col)
+            data = q.range(start, start + PAGE_SIZE - 1).execute().data or []
+            rows.extend(data)
+            if len(data) < PAGE_SIZE:
+                break
+            start += PAGE_SIZE
+    return rows
+
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def _cached_select(table, columns, filters, uid):
-    q = get_db().table(table).select(columns)
-    for key, value in filters:
-        q = q.eq(key, value)
-    return q.execute().data or []
+def _cached_fetch(table, columns, eq, in_col, in_vals, gte, lt, uid):
+    return _fetch(table, columns, eq, in_col, in_vals, gte, lt)
 
 
-def query_rows(table, columns="*", *, fresh=False, **filters):
-    """Read rows. Results are kept for a few seconds; fresh=True always asks the database."""
+def query_rows(table, columns="*", *, fresh=False, in_=None, gte=None, lt=None, **filters):
+    """Read rows (all pages). Results are kept a few seconds; fresh=True always asks the database.
+
+    in_=(column, values) keeps rows whose column is in values; gte/lt={column: value}.
+    """
+    eq = tuple(sorted(filters.items()))
+    in_col, in_vals = (in_[0], tuple(sorted(set(in_[1])))) if in_ else (None, ())
+    gte_t = tuple(sorted((gte or {}).items()))
+    lt_t = tuple(sorted((lt or {}).items()))
     if fresh:
-        q = get_db().table(table).select(columns)
-        for key, value in filters.items():
-            q = q.eq(key, value)
-        return q.execute().data or []
+        return _fetch(table, columns, eq, in_col, in_vals, gte_t, lt_t)
     uid = str((st.session_state.get("user") or {}).get("user_id", ""))
-    return _cached_select(table, columns, tuple(sorted(filters.items())), uid)
+    return _cached_fetch(table, columns, eq, in_col, in_vals, gte_t, lt_t, uid)
 
+
+def ensure_fresh_session(client):
+    """Refresh the login token shortly before it expires so a long evening never logs out."""
+    try:
+        session = client.auth.get_session()
+        expires = getattr(session, "expires_at", None)
+        if session and expires and expires - datetime.now().timestamp() < 300:
+            client.auth.refresh_session()
+    except Exception:
+        pass
+# ------------------------- BUSINESS DATA -------------------------
 
 def get_categories():
     rows = query_rows("item_categories", "category_id, category_name")
@@ -191,72 +291,43 @@ def get_products():
 
 
 def get_product_map():
-    return {
-        (int(p["category_id"]), int(p["product_id"])): p
-        for p in get_products()
-    }
+    return {(int(p["category_id"]), int(p["product_id"])): p for p in get_products()}
 
 
-def get_today_preparations():
-    today = date.today().isoformat()
+def get_preparations(day, fresh=False):
     return query_rows(
         "preparations",
-        "preparation_id, category_id, product_id, prepared_date, quantity_prepared, cost_per_piece, notes",
-        prepared_date=today,
+        "preparation_id, category_id, product_id, prepared_date, quantity_prepared, notes",
+        fresh=fresh,
+        prepared_date=day.isoformat(),
     )
 
 
-def get_sales_for_date(target_date):
-    rows = query_rows("sales", "sale_id, sale_datetime, payment_method, notes")
-    prefix = target_date.isoformat()
-    return [r for r in rows if str(r.get("sale_datetime", "")).startswith(prefix)]
-
-
-def get_sold_quantities(preparation_ids=None, fresh=False):
-    rows = query_rows("sale_items", "preparation_id, quantity_sold", fresh=fresh)
+def get_sold_quantities(preparation_ids, fresh=False):
+    ids = [int(i) for i in preparation_ids]
+    if not ids:
+        return {}
+    rows = query_rows("sale_items", "preparation_id, quantity_sold", fresh=fresh,
+                      in_=("preparation_id", ids))
     totals = {}
-    allowed = set(preparation_ids) if preparation_ids is not None else None
     for row in rows:
         pid = int(row["preparation_id"])
-        if allowed is None or pid in allowed:
-            totals[pid] = totals.get(pid, 0) + int(row["quantity_sold"])
+        totals[pid] = totals.get(pid, 0) + int(row["quantity_sold"])
     return totals
 
 
-def get_leftover_map(preparation_ids=None, fresh=False):
-    rows = query_rows("leftovers", "leftover_id, preparation_id, quantity_remaining, recorded_at, notes", fresh=fresh)
-    allowed = set(preparation_ids) if preparation_ids is not None else None
-    return {
-        int(r["preparation_id"]): r
-        for r in rows
-        if allowed is None or int(r["preparation_id"]) in allowed
-    }
-
-
-# ------------------------- SHARED BUSINESS DATA -------------------------
-# Every page reads from these helpers (and straight from the database), so a change made
-# on one page (prepared stock, a sale, an expense) shows up everywhere on the next refresh.
-
-
-def parse_timestamp(value):
-    """ISO timestamp text -> local datetime (or None)."""
-    if not value:
-        return None
-    text = str(value).replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        try:
-            parsed = datetime.fromisoformat(text[:19])
-        except ValueError:
-            return None
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone().replace(tzinfo=None)
-    return parsed
+def get_leftover_map(preparation_ids, fresh=False):
+    ids = [int(i) for i in preparation_ids]
+    if not ids:
+        return {}
+    rows = query_rows(
+        "leftovers", "leftover_id, preparation_id, quantity_remaining, recorded_at, notes",
+        fresh=fresh, in_=("preparation_id", ids),
+    )
+    return {int(r["preparation_id"]): r for r in rows}
 
 
 def get_user_names():
-    """{user_id: display name} for showing who recorded a sale."""
     try:
         rows = query_rows("app_user", "user_id, full_name, username")
     except Exception:
@@ -267,27 +338,52 @@ def get_user_names():
     }
 
 
-def get_sale_lines(target_date=None):
-    """Item-level sales: one dict per product line of every sale (newest first).
+def get_sales(start=None, end=None, cashier_id=None):
+    """Sales header rows for business days start..end (inclusive). None = no limit."""
+    gte = {"sale_datetime": _bound_iso(start)} if start else None
+    lt = {"sale_datetime": _bound_iso(end + timedelta(days=1))} if end else None
+    filters = {"recorded_by": cashier_id} if cashier_id else {}
+    return query_rows(
+        "sales", "sale_id, sale_datetime, payment_method, notes, recorded_by",
+        gte=gte, lt=lt, **filters,
+    )
 
-    target_date=None returns every date.
-    """
-    sales = query_rows("sales", "sale_id, sale_datetime, payment_method, recorded_by")
-    if target_date is not None:
-        prefix = target_date.isoformat()
-        sales = [s for s in sales if str(s.get("sale_datetime", "")).startswith(prefix)]
+
+def get_sale_items(sale_ids):
+    ids = [int(i) for i in sale_ids]
+    if not ids:
+        return []
+    return query_rows(
+        "sale_items", "sale_id, preparation_id, quantity_sold, unit_price",
+        in_=("sale_id", ids),
+    )
+
+
+def get_expenses(start=None, end=None):
+    gte = {"expense_date": start.isoformat()} if start else None
+    lt = {"expense_date": (end + timedelta(days=1)).isoformat()} if end else None
+    return query_rows(
+        "expenses",
+        "expense_id, expense_category_id, expense_date, amount, description, recorded_by, created_at",
+        gte=gte, lt=lt,
+    )
+
+
+def get_sale_lines(start=None, end=None, cashier_id=None):
+    """One dict per product line of every sale in the range (newest first)."""
+    sales = get_sales(start, end, cashier_id)
     if not sales:
         return []
-
     sale_lookup = {int(s["sale_id"]): s for s in sales}
-    items = query_rows("sale_items", "sale_id, preparation_id, quantity_sold, unit_price")
-    preps = query_rows("preparations", "preparation_id, category_id, product_id")
-    prep_lookup = {
-        int(p["preparation_id"]): (int(p["category_id"]), int(p["product_id"]))
-        for p in preps
-    }
+    items = get_sale_items(sale_lookup.keys())
+    prep_ids = {int(i["preparation_id"]) for i in items}
+    preps = query_rows(
+        "preparations", "preparation_id, category_id, product_id, prepared_date",
+        in_=("preparation_id", prep_ids),
+    ) if prep_ids else []
+    prep_lookup = {int(p["preparation_id"]): p for p in preps}
     product_map = get_product_map()
-    category_names = {int(c["category_id"]): c["category_name"] for c in get_categories()}
+    category_names = {c["category_id"]: c["category_name"] for c in get_categories()}
     cashiers = get_user_names()
 
     lines = []
@@ -295,16 +391,21 @@ def get_sale_lines(target_date=None):
         sale = sale_lookup.get(int(item["sale_id"]))
         if sale is None:
             continue
-        key = prep_lookup.get(int(item["preparation_id"]))
+        prep = prep_lookup.get(int(item["preparation_id"]))
+        key = (int(prep["category_id"]), int(prep["product_id"])) if prep else None
         product = product_map.get(key, {}) if key else {}
         quantity = int(item["quantity_sold"])
         price = as_float(item["unit_price"])
+        stamp = parse_timestamp(sale.get("sale_datetime"))
         lines.append({
             "sale_id": int(sale["sale_id"]),
             "sale_datetime": str(sale.get("sale_datetime") or ""),
-            "time": parse_timestamp(sale.get("sale_datetime")),
+            "time": stamp,
+            "day": business_day_of(sale.get("sale_datetime")),
             "payment": sale.get("payment_method") or "Cash",
+            "notes": sale.get("notes") or "",
             "cashier": cashiers.get(str(sale.get("recorded_by")), "Unknown"),
+            "preparation_id": int(item["preparation_id"]),
             "category": category_names.get(key[0], "Unknown") if key else "Unknown",
             "product": product.get("item_description", "Product no longer available"),
             "quantity": quantity,
@@ -320,7 +421,7 @@ PERIOD_OPTIONS = ["Today", "This Week", "This Month", "All Time"]
 
 def period_range(label, today=None):
     """(start_date, end_date) for a period label; (None, None) means all time."""
-    today = today or date.today()
+    today = today or business_today()
     if label == "Today":
         return today, today
     if label == "This Week":
@@ -330,35 +431,11 @@ def period_range(label, today=None):
     return None, None
 
 
-def in_range(day_text, start, end):
-    if start is None:
-        return True
-    try:
-        day = date.fromisoformat(str(day_text)[:10])
-    except ValueError:
-        return False
-    return start <= day <= end
-
-
 def get_financials(start=None, end=None):
-    """Sales, expenses and net earnings for a date range (None = all time).
-
-    Net Earnings = Total Sales Amount - Total Expenses.
-    """
-    sales = [
-        s for s in query_rows("sales", "sale_id, sale_datetime")
-        if in_range(s.get("sale_datetime"), start, end)
-    ]
-    sale_ids = {int(s["sale_id"]) for s in sales}
-    items = [
-        i for i in query_rows("sale_items", "sale_id, quantity_sold, unit_price")
-        if int(i["sale_id"]) in sale_ids
-    ]
-    expenses = [
-        e for e in query_rows("expenses", "expense_id, expense_date, amount")
-        if in_range(e.get("expense_date"), start, end)
-    ]
-
+    """Sales, expenses and net earnings for a range. Net = total sales - total expenses."""
+    sales = get_sales(start, end)
+    items = get_sale_items([s["sale_id"] for s in sales])
+    expenses = get_expenses(start, end)
     sales_total = sum(int(i["quantity_sold"]) * as_float(i["unit_price"]) for i in items)
     expenses_total = sum(as_float(e["amount"]) for e in expenses)
     return {
@@ -368,8 +445,402 @@ def get_financials(start=None, end=None):
         "transactions": len(sales),
         "units_sold": sum(int(i["quantity_sold"]) for i in items),
         "expense_count": len(expenses),
-    }
+        }
 
+# ------------------------- STOCK -------------------------
+
+def stock_level(prepared, remaining):
+    """Sold out at 0; Low at 3 pieces or 20% of what was prepared, whichever is more."""
+    if remaining <= 0:
+        return "Sold out"
+    if remaining <= max(3, math.ceil(prepared * 0.2)):
+        return "Low"
+    return "In stock"
+
+
+def get_stock(day, fresh=False):
+    """One row per prepared product for a business day: prepared, sold, remaining, closing."""
+    preps = get_preparations(day, fresh)
+    ids = [int(p["preparation_id"]) for p in preps]
+    sold = get_sold_quantities(ids, fresh)
+    left = get_leftover_map(ids, fresh)
+    product_map = get_product_map()
+    category_names = {c["category_id"]: c["category_name"] for c in get_categories()}
+
+    rows = []
+    for p in preps:
+        pid = int(p["preparation_id"])
+        key = (int(p["category_id"]), int(p["product_id"]))
+        product = product_map.get(key, {})
+        prepared = int(p["quantity_prepared"])
+        sold_qty = sold.get(pid, 0)
+        remaining = prepared - sold_qty
+        closing = left.get(pid)
+        rows.append({
+            "preparation_id": pid,
+            "key": key,
+            "category": category_names.get(key[0], "Uncategorized"),
+            "name": product.get("item_description", f"Product {key[1]}"),
+            "price": as_float(product.get("selling_price")),
+            "prepared": prepared,
+            "sold": sold_qty,
+            "remaining": remaining,
+            "closed": closing is not None,
+            "leftover_id": closing["leftover_id"] if closing else None,
+            "counted": int(closing["quantity_remaining"]) if closing else None,
+            "closing_note": (closing or {}).get("notes"),
+            "level": stock_level(prepared, remaining),
+        })
+    rows.sort(key=lambda r: (r["category"].lower(), r["name"].lower()))
+    return rows
+
+
+def get_history(day, lookback_days=21, per_product=7):
+    """Recent preparations per product before `day`: {(cat, prod): [newest first]}."""
+    rows = query_rows(
+        "preparations",
+        "preparation_id, category_id, product_id, prepared_date, quantity_prepared",
+        gte={"prepared_date": (day - timedelta(days=lookback_days)).isoformat()},
+        lt={"prepared_date": day.isoformat()},
+    )
+    ids = [int(r["preparation_id"]) for r in rows]
+    sold = get_sold_quantities(ids)
+    history = {}
+    for r in sorted(rows, key=lambda r: str(r["prepared_date"]), reverse=True):
+        key = (int(r["category_id"]), int(r["product_id"]))
+        entries = history.setdefault(key, [])
+        if len(entries) < per_product:
+            entries.append({
+                "date": str(r["prepared_date"])[:10],
+                "prepared": int(r["quantity_prepared"]),
+                "sold": sold.get(int(r["preparation_id"]), 0),
+            })
+    return history
+
+
+DAY_TYPES = {"Normal day": 1.0, "Slow day (rain)": 0.7, "Busy day": 1.2}
+
+
+def suggest_quantity(entries, factor=1.0):
+    """Average demand over recent days (+10% buffer), scaled for the kind of day.
+
+    A day the product sold out counts as 15% more demand, because sales were cut off.
+    """
+    if not entries:
+        return None
+    demand = [e["sold"] * (1.15 if e["sold"] >= e["prepared"] > 0 else 1.0) for e in entries]
+    avg = sum(demand) / len(demand)
+    if avg <= 0:
+        return None
+    return max(1, math.ceil(avg * 1.1 * factor))
+
+# ------------------------- CSV -------------------------
+
+def to_csv(rows):
+    """List of dicts -> CSV text that opens cleanly in Excel."""
+    if not rows:
+        return ""
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=list(rows[0].keys()))
+    writer.writeheader()
+    writer.writerows(rows)
+    return "\ufeff" + buffer.getvalue()
+
+# ------------------------- UI HELPERS -------------------------
+
+def _alert(fn, message, icon):
+    try:
+        fn(message, icon=icon)
+    except TypeError:
+        fn(message)
+
+
+def ok(message):
+    _alert(st.success, message, ":material/check_circle:")
+
+
+def warn(message):
+    _alert(st.warning, message, ":material/warning:")
+
+
+def fail(message):
+    _alert(st.error, message, ":material/error:")
+
+
+def note(message):
+    _alert(st.info, message, ":material/info:")
+
+
+def flash(message):
+    """Show a success message on the next page load (survives st.rerun())."""
+    st.session_state["flash"] = message
+
+
+def flash_error(message):
+    st.session_state["flash_error"] = message
+
+
+def page_header(heading, subtitle=None):
+    st.title(heading)
+    if subtitle:
+        st.caption(subtitle)
+    message = st.session_state.pop("flash", None)
+    if message:
+        ok(message)
+    problem = st.session_state.pop("flash_error", None)
+    if problem:
+        fail(problem)
+
+
+def require_owner(user):
+    if user.get("role") != "owner":
+        warn("This page is for the owner only.")
+        return False
+    return True
+
+
+def go_to_page(page_name):
+    st.session_state["selected_page"] = page_name
+
+
+def columns_centered(spec):
+    try:
+        return st.columns(spec, vertical_alignment="center")
+    except TypeError:
+        return st.columns(spec)
+
+
+def delete_row(table, match, what):
+    """Delete rows matching {column: value}. Returns (ok, error_message).
+
+    Row-level security can block a delete WITHOUT raising an error (it returns no
+    rows), so an empty result is reported instead of a false "deleted".
+    """
+    q = get_db().table(table).delete()
+    for column, value in match.items():
+        q = q.eq(column, value)
+    try:
+        result = q.execute()
+    except Exception as exc:
+        return False, f"Could not delete {what}: {friendly_error(exc)}"
+    if not (result.data or []):
+        return False, (
+            "Nothing was deleted. The record may already be gone, or the delete policy "
+            f"(row-level security) on the '{table}' table in Supabase does not allow it."
+        )
+    return True, ""
+
+
+def delete_panel(key, heading, options, caption, button_label="Delete"):
+    """Collapsed section: pick a record, tick the box, press the button.
+
+    options = {label shown: value}. Returns the chosen value only on the run where
+    the button is pressed with the box ticked, otherwise None.
+    """
+    with st.expander(heading, expanded=False):
+        st.caption(caption)
+        labels = list(options.keys())
+        if len(labels) == 1:
+            label = labels[0]
+            st.markdown(f"**{label}**")
+        else:
+            label = st.selectbox("Choose a record", labels, key=f"{key}_pick")
+        sure = st.checkbox("Yes, I am sure. This cannot be undone.", key=f"{key}_sure")
+        clicked = st.button(button_label, key=f"{key}_btn", disabled=not sure)
+    if clicked and sure:
+        st.session_state.pop(f"{key}_sure", None)
+        return options[label]
+    return None
+
+
+def load_profile(auth_user_id):
+    result = (
+        get_db().table("app_user").select("*")
+        .eq("user_id", str(auth_user_id)).limit(1).execute()
+    )
+    profiles = result.data or []
+    if not profiles:
+        return None
+    profile = profiles[0]
+    return profile if profile.get("is_active") else None
+
+
+@functools.lru_cache(maxsize=None)
+def file_to_data_uri(path_str, mime_type):
+    file_path = Path(path_str)
+    if not file_path.exists():
+        return None
+    return f"data:{mime_type};base64,{base64.b64encode(file_path.read_bytes()).decode('utf-8')}"
+
+
+def _find_logo_uri():
+    for name, mime in (("assets/logo.png", "image/png"), ("assets/logo.ico", "image/x-icon")):
+        uri = file_to_data_uri(name, mime)
+        if uri:
+            return uri
+    return None
+
+
+LOGO_URI = _find_logo_uri()
+
+
+def logo_img(css_class="brand-logo", height=34):
+    if not LOGO_URI:
+        return ""
+    return f'<img src="{LOGO_URI}" alt="" class="{css_class}" style="height:{height}px" />'
+
+
+ROLE_LABELS = {"owner": "Owner", "cashier": "Helper", "helper": "Helper"}
+
+# ------------------------- LOGIN -------------------------
+
+if "user" not in st.session_state:
+    left, center, right = st.columns([1, 1.2, 1])
+    with center:
+        with st.form("login_form"):
+            st.markdown(
+                f'<div class="login-head">{logo_img("login-logo-img", 64)}'
+                '<h1 class="login-title">SizzleLog</h1>'
+                '<p class="login-sub">Sign in to continue</p></div>',
+                unsafe_allow_html=True,
+            )
+            email = st.text_input("Email", placeholder="name@example.com")
+            password = st.text_input("Password", type="password", placeholder="Your password")
+            submitted = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+            st.markdown(
+                '<p class="login-foot">Forgot your password or need an account? Ask the owner.</p>',
+                unsafe_allow_html=True,
+            )
+
+        if submitted:
+            if not email.strip() or not password:
+                warn("Enter your email and password.")
+            else:
+                try:
+                    auth_response = base_supabase.auth.sign_in_with_password(
+                        {"email": email.strip(), "password": password}
+                    )
+                    auth_user = auth_response.user
+                    if not auth_user:
+                        fail("Sign in failed. Check your email and password.")
+                    else:
+                        st.session_state["supabase"] = base_supabase
+                        profile = load_profile(auth_user.id)
+                        if not profile:
+                            base_supabase.auth.sign_out()
+                            st.session_state.pop("supabase", None)
+                            fail("This login has no active SizzleLog profile. Ask the owner to set it up.")
+                        else:
+                            st.session_state["user"] = profile
+                            st.rerun()
+                except Exception as exc:
+                    message = friendly_error(exc)
+                    if "invalid login" in message.lower():
+                        message = "Sign in failed. Check your email and password."
+                    fail(message)
+
+    st.stop()
+
+# ------------------------- AUTHENTICATED APP -------------------------
+
+user = st.session_state["user"]
+db = get_db()
+st.session_state["supabase"] = db
+ensure_fresh_session(db)
+
+if not user.get("is_active", False):
+    fail("This account is inactive. Contact the owner.")
+    st.session_state.clear()
+    st.rerun()
+
+role = user.get("role", "")
+is_owner = role == "owner"
+display_name = user.get("full_name") or user.get("username") or "SizzleLog user"
+role_label = ROLE_LABELS.get(role, role.capitalize())
+
+if is_owner:
+    NAV_GROUPS = [
+        ("Home", ["Overview"]),
+        ("Daily routine", ["Preparation", "Sales", "Leftovers", "Expenses"]),
+        ("Reports", ["Reports"]),
+        ("Manage", ["Products", "User Management"]),
+    ]
+else:
+    NAV_GROUPS = [("Helper", ["Sales", "My Transactions"])]
+
+pages = [p for _, group_pages in NAV_GROUPS for p in group_pages]
+if st.session_state.get("selected_page") not in pages:
+    st.session_state["selected_page"] = pages[0]
+
+PAGE_TITLES = {
+    "Overview": "Home",
+    "Preparation": "Prepare Stock",
+    "Sales": "Sales" if is_owner else "Sales Counter",
+    "Leftovers": "Close Stock",
+    "Expenses": "Expenses",
+    "Reports": "Reports",
+    "Products": "Products",
+    "User Management": "Users",
+    "My Transactions": "My Transactions",
+}
+
+NAV_ICONS = {
+    "Overview": ":material/home:",
+    "Sales": ":material/point_of_sale:",
+    "Preparation": ":material/local_fire_department:",
+    "Leftovers": ":material/inventory_2:",
+    "Expenses": ":material/payments:",
+    "Reports": ":material/bar_chart:",
+    "Products": ":material/sell:",
+    "User Management": ":material/group:",
+    "My Transactions": ":material/receipt_long:",
+}
+
+
+def sidebar_button(label, icon=None, **kwargs):
+    try:
+        return st.button(label, icon=icon, **kwargs)
+    except TypeError:
+        return st.button(label, **kwargs)
+
+
+with st.sidebar:
+    st.markdown(
+        f'<div class="side-brand">{logo_img("side-logo", 36)}<span>SizzleLog</span></div>',
+        unsafe_allow_html=True,
+    )
+    initial = html.escape(str(display_name).strip()[:1].upper() or "S")
+    st.markdown(
+        f'<div class="side-user"><div class="side-avatar">{initial}</div><div>'
+        f'<div class="side-user-name">{html.escape(str(display_name))}</div>'
+        f'<div class="side-user-role">{html.escape(role_label)}</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    for group_label, group_pages in NAV_GROUPS:
+        st.markdown(f'<div class="side-nav-label">{group_label}</div>', unsafe_allow_html=True)
+        for page_name in group_pages:
+            sidebar_button(
+                PAGE_TITLES[page_name],
+                icon=NAV_ICONS.get(page_name),
+                key=f"nav_{page_name}",
+                use_container_width=True,
+                type="primary" if st.session_state.get("selected_page") == page_name else "secondary",
+                on_click=go_to_page,
+                args=(page_name,),
+            )
+
+    selected_page = st.session_state["selected_page"]
+    st.markdown('<div class="side-nav-label">Account</div>', unsafe_allow_html=True)
+    if sidebar_button("Log out", icon=":material/logout:", key="nav_logout", use_container_width=True):
+        try:
+            db.auth.sign_out()
+        except Exception:
+            pass
+        st.session_state.clear()
+        st.rerun()
+
+# ------------------------- LIVE BLOCKS (OVERVIEW) -------------------------
 
 def live_fragment(run_every):
     """Auto-refreshing block (Streamlit 1.37+). Falls back to a normal block on older versions."""
@@ -384,77 +855,96 @@ def live_fragment(run_every):
     return wrap
 
 
+def stock_alerts(stock):
+    """Sold-out and low-stock messages for the open products."""
+    open_rows = [r for r in stock if not r["closed"]]
+    sold_out = [r["name"] for r in open_rows if r["level"] == "Sold out"]
+    low = [f'{r["name"]} ({r["remaining"]} left)' for r in open_rows if r["level"] == "Low"]
+    if sold_out:
+        warn("Sold out: " + ", ".join(sold_out) + ".")
+    if low:
+        note("Running low: " + ", ".join(low) + ".")
+
+
+@live_fragment(5)
+def stock_watch():
+    """What is left on the table right now. Re-reads the database every 5 seconds."""
+    try:
+        stock = get_stock(business_today())
+    except Exception as exc:
+        fail(f"Could not load stock: {friendly_error(exc)}")
+        return
+    st.subheader("Stock right now")
+    if not stock:
+        st.caption("Nothing prepared today yet.")
+        return
+    stock_alerts(stock)
+    st.dataframe(
+        [
+            {
+                "Product": r["name"],
+                "Prepared": r["prepared"],
+                "Sold": r["sold"],
+                "Left": max(r["remaining"], 0),
+                "Status": "Closed" if r["closed"] else r["level"],
+            }
+            for r in stock
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.caption(f"Updated {datetime.now().strftime('%I:%M:%S %p').lstrip('0')}. Refreshes every 5 seconds.")
+
+
 @live_fragment(5)
 def business_summary():
     """Total Sales, Total Expenses and Net Earnings. Re-reads the database every 5 seconds."""
     period = st.radio(
-        "Period",
-        PERIOD_OPTIONS,
-        horizontal=True,
-        key="overview_period",
+        "Period", PERIOD_OPTIONS, horizontal=True, key="overview_period",
         label_visibility="collapsed",
     )
     start, end = period_range(period)
-
     try:
         totals = get_financials(start, end)
     except Exception as exc:
-        st.error(f"Could not load the business summary: {exc}")
+        fail(f"Could not load the business summary: {friendly_error(exc)}")
         return
 
-    scope = "Today" if period == "Today" else period
     net = totals["net"]
-
     m1, m2, m3 = st.columns(3)
-    m1.metric(
-        "Total Sales Amount",
-        money(totals["sales_total"]),
-        help=f"Total revenue from all sales recorded ({scope.lower()}).",
-    )
-    m2.metric(
-        "Total Expenses",
-        money(totals["expenses_total"]),
-        help=f"Everything logged on the Expenses page ({scope.lower()}).",
-    )
-    m3.metric(
-        "Net Earnings (Profit)",
-        money(net),
-        delta=(f"{money(net)} profit" if net >= 0 else f"-{money(abs(net))} loss"),
-        help="Net Earnings = Total Sales Amount - Total Expenses.",
-    )
+    m1.metric("Total sales", money(totals["sales_total"]))
+    m2.metric("Total expenses", money(totals["expenses_total"]))
+    m3.metric("Net earnings (profit)" if net >= 0 else "Net earnings (loss)", money(net))
 
     n1, n2, n3 = st.columns(3)
     n1.metric("Transactions", f"{totals['transactions']:,}")
-    n2.metric("Pieces Sold", f"{totals['units_sold']:,}")
-    n3.metric("Expense Entries", f"{totals['expense_count']:,}")
+    n2.metric("Pieces sold", f"{totals['units_sold']:,}")
+    n3.metric("Expense entries", f"{totals['expense_count']:,}")
+    st.caption("Net earnings = total sales − total expenses. Only as complete as the expenses you log.")
 
-    st.caption(
-        f"Showing: {scope}  ·  Net Earnings = Total Sales Amount − Total Expenses  ·  "
-        f"Live: refreshed {datetime.now().strftime('%I:%M:%S %p')}, then every 5 seconds."
-    )
 
+# ------------------------- PAGE HELPERS -------------------------
 
 def render_sales_breakdown():
-    """Owner view: which products sold, how many units, at what price, and when."""
+    """Owner view: which products sold, how many, at what price, and when."""
     import pandas as pd
 
     f1, f2 = st.columns([2, 1])
     with f1:
-        chosen_date = st.date_input("Business Date", value=date.today(), key="sales_breakdown_date")
+        chosen_date = st.date_input("Business date", value=business_today(), key="sales_breakdown_date")
     with f2:
         st.write("")
         show_all = st.checkbox("Show all dates", key="sales_breakdown_all")
 
     try:
-        lines = get_sale_lines(None if show_all else chosen_date)
+        lines = get_sale_lines(None, None) if show_all else get_sale_lines(chosen_date, chosen_date)
     except Exception as exc:
-        st.error(f"Could not load sales details: {exc}")
+        fail(f"Could not load sales details: {friendly_error(exc)}")
         return
 
-    scope_text = "all dates" if show_all else chosen_date.strftime("%B %d, %Y")
-
+    scope_text = "all dates" if show_all else short_date(chosen_date)
     if not lines:
-        st.info(f"No sales have been recorded for {scope_text}.")
+        note(f"No sales were recorded for {scope_text}.")
         return
 
     total_sales = sum(l["subtotal"] for l in lines)
@@ -462,21 +952,16 @@ def render_sales_breakdown():
     transactions = len({l["sale_id"] for l in lines})
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Sales", money(total_sales))
+    m1.metric("Total sales", money(total_sales))
     m2.metric("Transactions", f"{transactions:,}")
-    m3.metric("Units Sold", f"{total_units:,}")
-    m4.metric("Average Sale", money(total_sales / transactions))
+    m3.metric("Pieces sold", f"{total_units:,}")
+    m4.metric("Average sale", money(total_sales / transactions))
 
-    # ---- units sold per product ----
-    st.subheader("Units Sold per Product")
-    st.caption(f"Sales for {scope_text}. Sorted by units sold.")
-
+    st.subheader("Pieces sold per product")
     per_product = {}
     for l in lines:
         entry = per_product.setdefault(
-            (l["category"], l["product"]),
-            {"units": 0, "revenue": 0.0, "sales": set()},
-        )
+            (l["category"], l["product"]), {"units": 0, "revenue": 0.0, "sales": set()})
         entry["units"] += l["quantity"]
         entry["revenue"] += l["subtotal"]
         entry["sales"].add(l["sale_id"])
@@ -486,29 +971,24 @@ def render_sales_breakdown():
             {
                 "Category": category,
                 "Product": product,
-                "Units Sold": data["units"],
-                "Avg Unit Price": data["revenue"] / data["units"] if data["units"] else 0.0,
-                "Sales Amount": data["revenue"],
-                "In Transactions": len(data["sales"]),
+                "Pieces sold": data["units"],
+                "Average price": data["revenue"] / data["units"] if data["units"] else 0.0,
+                "Sales": data["revenue"],
+                "Receipts": len(data["sales"]),
             }
             for (category, product), data in per_product.items()
         ),
-        key=lambda r: (-r["Units Sold"], r["Product"]),
+        key=lambda r: (-r["Pieces sold"], r["Product"]),
     )
-
     st.dataframe(
-        product_rows,
-        use_container_width=True,
-        hide_index=True,
+        product_rows, use_container_width=True, hide_index=True,
         column_config={
-            "Units Sold": st.column_config.NumberColumn(format="%d"),
-            "Avg Unit Price": st.column_config.NumberColumn(format="₱%.2f"),
-            "Sales Amount": st.column_config.NumberColumn(format="₱%.2f"),
+            "Average price": st.column_config.NumberColumn(format="₱%.2f"),
+            "Sales": st.column_config.NumberColumn(format="₱%.2f"),
         },
     )
-
     chart_frame = pd.DataFrame(
-        {"Units Sold": [r["Units Sold"] for r in product_rows]},
+        {"Pieces sold": [r["Pieces sold"] for r in product_rows]},
         index=[r["Product"] for r in product_rows],
     )
     try:
@@ -516,51 +996,138 @@ def render_sales_breakdown():
     except TypeError:
         st.bar_chart(chart_frame)
 
-    # ---- item-by-item detail ----
-    st.subheader("Item-by-Item Sales Detail")
-    st.caption("Every product line from every receipt, newest first.")
-
+    st.subheader("Every item sold")
+    st.caption("Each product line from each receipt, newest first.")
     time_format = "%I:%M %p" if not show_all else "%b %d, %I:%M %p"
     st.dataframe(
         [
             {
-                "Time": l["time"].strftime(time_format) if l["time"] else l["sale_datetime"][:16],
-                "Receipt #": l["sale_id"],
+                "Time": l["time"].strftime(time_format).lstrip("0") if l["time"] else l["sale_datetime"][:16],
+                "Receipt": l["sale_id"],
                 "Product": l["product"],
-                "Category": l["category"],
-                "Qty Sold": l["quantity"],
-                "Unit Price": l["unit_price"],
+                "Qty": l["quantity"],
+                "Unit price": l["unit_price"],
                 "Subtotal": l["subtotal"],
-                "Cashier": l["cashier"],
-                "Payment": l["payment"],
+                "Helper": l["cashier"],
             }
             for l in lines
         ],
-        use_container_width=True,
-        hide_index=True,
+        use_container_width=True, hide_index=True,
         column_config={
-            "Qty Sold": st.column_config.NumberColumn(format="%d"),
-            "Unit Price": st.column_config.NumberColumn(format="₱%.2f"),
+            "Unit price": st.column_config.NumberColumn(format="₱%.2f"),
             "Subtotal": st.column_config.NumberColumn(format="₱%.2f"),
         },
     )
-    st.caption(
-        f"{len(lines):,} item line(s) in {transactions:,} transaction(s). "
-        f"Totals: {total_units:,} pieces, {money(total_sales)}."
+
+    # ---- void a wrong sale (owner only) ----
+    receipts = {}
+    for l in lines:
+        r = receipts.setdefault(l["sale_id"], {"time": l["time"], "total": 0.0, "cashier": l["cashier"]})
+        r["total"] += l["subtotal"]
+    void_options = {
+        f'Receipt #{sid} · {fmt_time(r["time"])} · {money(r["total"])} · {r["cashier"]}': sid
+        for sid, r in sorted(receipts.items(), reverse=True)[:60]
+    }
+    picked = delete_panel(
+        "void_sale", "Cancel a sale made by mistake", void_options,
+        "Removes the whole receipt and puts its pieces back in stock. Shows the 60 newest receipts in this view.",
+        button_label="Cancel this sale",
     )
+    if picked:
+        try:
+            get_db().table("sale_items").delete().eq("sale_id", picked).execute()
+        except Exception as exc:
+            fail(f"Could not cancel the sale: {friendly_error(exc)}")
+        else:
+            done, message = delete_row("sales", {"sale_id": picked}, "the sale")
+            if done:
+                flash(f"Receipt #{picked} was cancelled and its pieces are back in stock.")
+                st.rerun()
+            else:
+                fail(message)
+
+# ---- Sales Counter: cart actions (callbacks run before the page redraws, so one tap = one refresh) ----
+
+def add_to_cart(prep_id, name, category, price, stock):
+    cart = st.session_state.setdefault("cart", {})
+    current = int(cart.get(prep_id, {}).get("quantity", 0))
+    if current < stock:
+        cart[prep_id] = {
+            "preparation_id": prep_id, "name": name, "category": category,
+            "unit_price": price, "quantity": current + 1,
+        }
+    st.session_state.pop("just_sold", None)
+
+
+def change_cart_qty(prep_id, delta, stock):
+    cart = st.session_state.setdefault("cart", {})
+    item = cart.get(prep_id)
+    if not item:
+        return
+    new_qty = min(int(item["quantity"]) + delta, stock)
+    if new_qty <= 0:
+        cart.pop(prep_id, None)
+    else:
+        item["quantity"] = new_qty
+
+
+def remove_from_cart(prep_id):
+    st.session_state.setdefault("cart", {}).pop(prep_id, None)
+
+
+def clear_cart():
+    st.session_state["cart"] = {}
+
+
+def set_category(category):
+    st.session_state["pos_category_filter"] = category
+
+
+def set_cash(cash_key, amount):
+    st.session_state[cash_key] = float(amount)
+
+
+def receipt_html(receipt):
+    rows = "".join(
+        f'<tr><td>{html.escape(i["name"])}</td><td class="n">{i["quantity"]}</td>'
+        f'<td class="n">{money(i["unit_price"])}</td><td class="n">{money(i["subtotal"])}</td></tr>'
+        for i in receipt["items"]
+    )
+    return f"""
+    <div style="font-family:Arial,Helvetica,sans-serif;max-width:340px;margin:0 auto;color:#1A1A1A">
+      <style>
+        td,th{{padding:4px 2px;font-size:14px;text-align:left}} .n{{text-align:right}}
+        table{{width:100%;border-collapse:collapse}} hr{{border:0;border-top:1px dashed #1A1A1A}}
+        button{{width:100%;min-height:48px;margin-top:10px;font-size:16px;font-weight:600;
+               background:#A8141C;color:#fff;border:0;border-radius:6px;cursor:pointer}}
+        @media print{{button{{display:none}}}}
+      </style>
+      <h3 style="margin:0;text-align:center">SizzleLog</h3>
+      <p style="margin:2px 0 8px;text-align:center;font-size:13px">Sales receipt #{receipt["sale_id"]}<br>
+        {html.escape(receipt["date"])}<br>Helper: {html.escape(str(receipt["cashier"]))}</p>
+      <hr>
+      <table><tr><th>Item</th><th class="n">Qty</th><th class="n">Price</th><th class="n">Total</th></tr>{rows}</table>
+      <hr>
+      <table>
+        <tr><td><b>Total</b></td><td class="n"><b>{money(receipt["total"])}</b></td></tr>
+        <tr><td>Cash received</td><td class="n">{money(receipt["cash"])}</td></tr>
+        <tr><td>Change</td><td class="n">{money(receipt["change"])}</td></tr>
+      </table>
+      <p style="text-align:center;font-size:13px">Thank you for your purchase!</p>
+      <button onclick="window.print()">Print receipt</button>
+    </div>
+    """
 
 
 def save_prepared_quantity(widget_key, date_iso, category_id, product_id, prep_id, sold, saved, name):
-    """on_change handler for the Prepare Stock rows: saves one product's quantity immediately."""
+    """on_change handler for Prepare Stock rows: saves one product's quantity immediately."""
     new_qty = int(st.session_state.get(widget_key) or 0)
     if new_qty == saved:
         return
     try:
         if new_qty < sold:
             raise ValueError(
-                f"{name}: {sold} piece(s) were already sold, so the prepared quantity "
-                f"can't go below {sold}."
-            )
+                f"{pieces(sold)} of {name} were already sold, so the quantity can't go below {sold}.")
         if prep_id is None:
             if new_qty > 0:
                 get_db().table("preparations").insert({
@@ -571,1332 +1138,272 @@ def save_prepared_quantity(widget_key, date_iso, category_id, product_id, prep_i
                     "recorded_by": st.session_state["user"]["user_id"],
                 }).execute()
         elif new_qty == 0:
-            ok, message = delete_row(
-                "preparations", {"preparation_id": prep_id}, "the preparation record"
-            )
-            if not ok:
+            done, message = delete_row("preparations", {"preparation_id": prep_id}, "the preparation record")
+            if not done:
                 raise ValueError(message)
         else:
             get_db().table("preparations").update(
-                {"quantity_prepared": new_qty}
-            ).eq("preparation_id", prep_id).execute()
-        flash(
-            f"{name}: prepared quantity "
-            + ("cleared." if new_qty == 0 else f"saved as {new_qty}.")
-        )
+                {"quantity_prepared": new_qty}).eq("preparation_id", prep_id).execute()
+        flash(f"{name}: " + ("cleared." if new_qty == 0 else f"{new_qty} prepared."))
     except Exception as exc:
         st.session_state[widget_key] = saved
-        flash_error(f"Could not save {name}: {exc}")
+        flash_error(f"Could not save {name}: {friendly_error(exc)}")
 
 
-def page_header(section, heading, subtitle):
-    st.markdown(f'<div class="eyebrow">{html.escape(section)}</div>', unsafe_allow_html=True)
-    st.title(heading)
-    st.caption(subtitle)
-    flash_message = st.session_state.pop("flash", None)
-    if flash_message:
-        st.success(flash_message)
-    flash_problem = st.session_state.pop("flash_error", None)
-    if flash_problem:
-        st.error(flash_problem)
-
-
-def require_owner(user):
-    if user.get("role") != "owner":
-        st.warning("This section is available to the owner only.")
-        return False
-    return True
-
-
-def flash_error(message):
-    """Show an error message on the next page load (used by on_change callbacks)."""
-    st.session_state["flash_error"] = message
-
-
-def flash(message):
-    """Show a success message on the next page load (survives st.rerun())."""
-    st.session_state["flash"] = message
-
-
-def delete_row(table, match, what):
-    """Delete the row(s) matching `match` ({column: value}). Returns (ok, error_message).
-
-    Supabase row-level security can block a delete WITHOUT raising an error (it just
-    returns no rows), so an empty result is reported instead of a false "deleted".
-    """
-    q = get_db().table(table).delete()
-    for column, value in match.items():
-        q = q.eq(column, value)
+def bulk_prepare(day, rows, message):
+    """Insert several preparation records at once (products with no record yet)."""
     try:
-        result = q.execute()
+        get_db().table("preparations").insert([
+            {
+                "category_id": r["category_id"], "product_id": r["product_id"],
+                "prepared_date": day.isoformat(), "quantity_prepared": int(r["qty"]),
+                "recorded_by": st.session_state["user"]["user_id"],
+            }
+            for r in rows
+        ]).execute()
+        flash(message)
     except Exception as exc:
-        return False, f"Could not delete {what}: {exc}"
-    if not (result.data or []):
-        return False, (
-            f"Nothing was deleted. The record may already be gone, or the delete policy "
-            f"(row-level security) on the '{table}' table in Supabase does not allow it."
-        )
-    return True, ""
-
-
-def delete_panel(key, heading, options, caption):
-    """Collapsed 'delete' section: pick a record, tick the box, press Delete.
-
-    options = {label shown to the user: value}. Returns the chosen value only on the
-    run where Delete is pressed with the box ticked, otherwise None.
-    """
-    with st.expander(f"🗑️ {heading}", expanded=False):
-        st.caption(caption)
-        labels = list(options.keys())
-        if len(labels) == 1:
-            label = labels[0]
-            st.markdown(f"**{label}**")
-        else:
-            label = st.selectbox("Choose a record", labels, key=f"{key}_pick")
-        sure = st.checkbox("Yes, delete this permanently", key=f"{key}_sure")
-        clicked = st.button("Delete", key=f"{key}_btn", disabled=not sure)
-    if clicked and sure:
-        # un-tick so the next record isn't pre-confirmed after the rerun
-        st.session_state.pop(f"{key}_sure", None)
-        return options[label]
-    return None
-
-
-def go_to_page(page_name):
-    st.session_state["selected_page"] = page_name
-
-
-def load_profile(auth_user_id):
-    result = (
-        get_db().table("app_user")
-        .select("*")
-        .eq("user_id", str(auth_user_id))
-        .limit(1)
-        .execute()
-    )
-    profiles = result.data or []
-    if not profiles:
-        return None
-    profile = profiles[0]
-    return profile if profile.get("is_active") else None
-
-
-# ------------------------- LOGIN -------------------------
-
-@functools.lru_cache(maxsize=None)
-def file_to_data_uri(path_str, mime_type):
-    file_path = Path(path_str)
-    if not file_path.exists():
-        return None
-    encoded = base64.b64encode(file_path.read_bytes()).decode("utf-8")
-    return f"data:{mime_type};base64,{encoded}"
-
-
-def _find_logo_uri():
-    """Use assets/logo.png; fall back to the old assets/logo.ico if the PNG is missing."""
-    for name, mime in (("assets/logo.png", "image/png"), ("assets/logo.ico", "image/x-icon")):
-        uri = file_to_data_uri(name, mime)
-        if uri:
-            return uri
-    return None
-
-
-LOGO_URI = _find_logo_uri()
-
-
-def logo_img(css_class="brand-logo", height=34):
-    """Inline <img> for the SizzleLog logo; empty string if the file is missing."""
-    if not LOGO_URI:
-        return ""
-    return f'<img src="{LOGO_URI}" alt="SizzleLog" class="{css_class}" style="height:{height}px" />'
-
-
-if "user" not in st.session_state:
-    bg_uri = None
-    for _name, _mime in (
-        ("login-bg.jpg", "image/jpeg"),
-        ("login-bg.jpeg", "image/jpeg"),
-        ("login-bg.png", "image/png"),
-        ("login-bg.webp", "image/webp"),
-    ):
-        bg_uri = file_to_data_uri(f"assets/{_name}", _mime)
-        if bg_uri:
-            break
-    logo_uri = LOGO_URI
-
-    if bg_uri:
-        st.markdown(
-            f"""
-            <style>
-            .stApp {{
-                background:
-                    linear-gradient(rgba(60, 14, 18, 0.42), rgba(18, 5, 7, 0.72)),
-                    url("{bg_uri}") center center / cover no-repeat fixed;
-            }}
-            header[data-testid="stHeader"] {{
-                background: transparent !important;
-            }}
-            [data-testid="stToolbar"] {{
-                display: none;
-            }}
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    logo_html = (
-        f'<img src="{logo_uri}" alt="SizzleLog Logo" class="login-logo-img" />'
-        if logo_uri
-        else ""
-    )
-
-    left, center, right = st.columns([1, 1.2, 1])
-    with center:
-        with st.form("login_form"):
-            st.markdown(
-                f"""
-                <div class="login-head">
-                    {logo_html}
-                    <h2 class="login-title">Login</h2>
-                    <p class="login-sub">Welcome back to SizzleLog</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            email = st.text_input("Email", placeholder="you@example.com")
-            password = st.text_input("Password", type="password", placeholder="Enter your password")
-            submitted = st.form_submit_button("Login", type="primary", use_container_width=True)
-            st.markdown(
-                """
-                <div class="login-foot">
-                    Forgot your password? Ask the owner to reset it.<br>
-                    Only the owner can create accounts.
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-        if submitted:
-            if not email.strip() or not password:
-                st.warning("Please enter your email and password.")
-            else:
-                try:
-                    auth_response = base_supabase.auth.sign_in_with_password(
-                        {"email": email.strip(), "password": password}
-                    )
-                    auth_user = auth_response.user
-                    if not auth_user:
-                        st.error("Login failed. Check your email and password.")
-                    else:
-                        # Keep this authenticated client for all subsequent queries.
-                        st.session_state["supabase"] = base_supabase
-                        profile = load_profile(auth_user.id)
-                        if not profile:
-                            base_supabase.auth.sign_out()
-                            st.session_state.pop("supabase", None)
-                            st.error("No active SizzleLog profile was found for this account. Ask the owner to check app_user.")
-                        else:
-                            st.session_state["user"] = profile
-                            st.rerun()
-                except Exception as exc:
-                    st.error(f"Login error: {exc}")
-
-    st.stop()
-
-# ------------------------- AUTHENTICATED APP -------------------------
-
-user = st.session_state["user"]
-db = get_db()
-
-st.markdown(PANEL_CSS, unsafe_allow_html=True)
-
-# Restore the authenticated client reference on every Streamlit rerun.
-# The object stored after sign-in carries the Supabase auth session.
-st.session_state["supabase"] = db
-
-if not user.get("is_active", False):
-    st.error("This account is inactive. Contact the owner.")
-    st.session_state.clear()
-    st.rerun()
-
-role = user.get("role", "")
-display_name = user.get("full_name") or user.get("username") or "SizzleLog User"
-
-
-# ------------------------- SIDEBAR & NAVIGATION -------------------------
-if role == "owner":
-    NAV_GROUPS = [
-        ("Home", ["Overview"]),
-        ("Daily routine", ["Preparation", "Sales", "Leftovers", "Expenses"]),
-        ("Manage", ["Products", "User Management"]),
-    ]
-else:
-    NAV_GROUPS = [
-        ("Cashier", ["Sales", "My Transactions"]),
-    ]
-
-pages = [p for _, group_pages in NAV_GROUPS for p in group_pages]
-
-# Reset navigation if the previous page is not allowed
-if st.session_state.get("selected_page") not in pages:
-    st.session_state["selected_page"] = pages[0]
-
-# ------------------------- NAVIGATION -------------------------
-
-PAGE_TITLES = {
-    "Overview": "Home",
-    "Preparation": "Prepare Stock",
-    "Sales": "Sales" if role == "owner" else "Sales Counter",
-    "Leftovers": "Close Stock",
-    "Expenses": "Expenses",
-    "Products": "Products",
-    "User Management": "Users",
-    "My Transactions": "My Transactions",
-}
-
-ROUTINE_STEPS = {"Preparation": 1, "Sales": 2, "Leftovers": 3}
-
-
-def nav_label(page_name):
-    return PAGE_TITLES[page_name]
-
-
-NAV_ICONS = {
-    "Overview": ":material/dashboard:",
-    "Sales": ":material/point_of_sale:",
-    "Preparation": ":material/local_fire_department:",
-    "Leftovers": ":material/inventory_2:",
-    "Expenses": ":material/payments:",
-    "Products": ":material/sell:",
-    "User Management": ":material/group:",
-    "My Transactions": ":material/receipt_long:",
-}
-
-
-def sidebar_button(label, icon=None, **kwargs):
-    """st.button with an optional Material icon; falls back if this Streamlit is too old."""
-    try:
-        return st.button(label, icon=icon, **kwargs)
-    except TypeError:
-        return st.button(label, **kwargs)
-
-
-# Sidebar
-with st.sidebar:
-    st.markdown(
-        f"""
-        <div class="side-brand">
-          <div class="side-brand-name">{logo_img("side-logo", 60)}<span>SizzleLog</span></div>
-          <div class="side-brand-tag">BBQ business management</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    safe_name = html.escape(str(display_name))
-    initial = html.escape(str(display_name).strip()[:1].upper() or "S")
-    st.markdown(
-        f"""
-        <div class="side-user">
-          <div class="side-avatar">{initial}</div>
-          <div>
-            <div class="side-user-name">{safe_name}</div>
-            <div class="side-user-role">{html.escape(role.capitalize())}</div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.divider()
-
-    for group_label, group_pages in NAV_GROUPS:
-        st.markdown(f'<div class="side-nav-label">{group_label}</div>', unsafe_allow_html=True)
-        for page_name in group_pages:
-            sidebar_button(
-                nav_label(page_name),
-                icon=NAV_ICONS.get(page_name),
-                key=f"nav_{page_name}",
-                use_container_width=True,
-                type="primary" if st.session_state.get("selected_page") == page_name else "secondary",
-                on_click=go_to_page,
-                args=(page_name,),
-            )
-
-    selected_page = st.session_state["selected_page"]
-
-    st.divider()
-
-    if sidebar_button("Log Out", icon=":material/logout:", key="nav_logout", use_container_width=True):
-        try:
-            db.auth.sign_out()
-        except Exception:
-            pass
-
-        st.session_state.clear()
-        st.rerun()
-
-
+        flash_error(f"Could not save the quantities: {friendly_error(exc)}")
 
 # ------------------------- OVERVIEW -------------------------
 
 if selected_page == "Overview":
-    today = date.today()
+    today = business_today()
     yesterday = today - timedelta(days=1)
-    current_hour = datetime.now().hour
+    now_hour = datetime.now().hour
 
-    # ------------------------- LOAD DAILY RECORDS -------------------------
+    page_header("Home", f"{datetime.now():%A, %B} {datetime.now().day}, {datetime.now().year}")
 
     try:
-        # Sales
-        sales_today = get_sales_for_date(today)
-        sales_yesterday = get_sales_for_date(yesterday)
-
-        today_sale_ids = {
-            int(s["sale_id"]) for s in sales_today
-        }
-        yesterday_sale_ids = {
-            int(s["sale_id"]) for s in sales_yesterday
-        }
-
-        all_sale_items = query_rows(
-            "sale_items",
-            "sale_id, preparation_id, quantity_sold, unit_price",
-        )
-
-        today_items = [
-            item for item in all_sale_items
-            if int(item["sale_id"]) in today_sale_ids
-        ]
-
-        yesterday_items = [
-            item for item in all_sale_items
-            if int(item["sale_id"]) in yesterday_sale_ids
-        ]
-
-        today_sales_total = sum(
-            int(item["quantity_sold"]) * as_float(item["unit_price"])
-            for item in today_items
-        )
-
-        yesterday_sales_total = sum(
-            int(item["quantity_sold"]) * as_float(item["unit_price"])
-            for item in yesterday_items
-        )
-
-        today_pieces_sold = sum(
-            int(item["quantity_sold"]) for item in today_items
-        )
-
-        # Expenses
-        all_expenses = query_rows(
-            "expenses",
-            "expense_id, expense_date, amount",
-        )
-
-        expenses_today = [
-            e for e in all_expenses
-            if str(e["expense_date"]) == today.isoformat()
-        ]
-
-        expenses_yesterday = [
-            e for e in all_expenses
-            if str(e["expense_date"]) == yesterday.isoformat()
-        ]
-
-        today_expense_total = sum(
-            as_float(e["amount"]) for e in expenses_today
-        )
-
-        yesterday_expense_total = sum(
-            as_float(e["amount"]) for e in expenses_yesterday
-        )
-
-        # Preparation
-        preparations = get_today_preparations()
-        products = get_products()
-
-        prepared_total = sum(
-            int(p["quantity_prepared"]) for p in preparations
-        )
-
-        prepared_product_count = len(preparations)
-
-        # Stock movement
-        preparation_ids = [
-            int(p["preparation_id"]) for p in preparations
-        ]
-
-        sold_map = get_sold_quantities(preparation_ids)
-        leftover_map = get_leftover_map(preparation_ids)
-
-        total_sold = sum(sold_map.values())
-
-        expected_remaining = sum(
-            max(
-                int(p["quantity_prepared"])
-                - sold_map.get(int(p["preparation_id"]), 0),
-                0,
-            )
-            for p in preparations
-        )
-
-        actual_leftovers = sum(
-            int(item["quantity_remaining"])
-            for item in leftover_map.values()
-        )
-
-        closed_products = len(leftover_map)
-        products_to_close = len(preparations)
-
-        # Business status
-        if not preparations:
-            business_status = "Preparation Not Started"
-            status_message = (
-                "Record today's prepared stock before opening the sales counter."
-            )
-        elif closed_products == products_to_close:
-            business_status = "Stock Closed for the Day"
-            status_message = (
-                "All prepared products have recorded closing quantities."
-            )
-        elif current_hour < 18:
-            business_status = "Pre-Opening"
-            status_message = (
-                "Review today's preparation and make sure stock is ready "
-                "before the 6:00 PM opening."
-            )
-        else:
-            business_status = "Business Hours"
-            status_message = (
-                "Monitor sales and available stock. Record actual leftovers "
-                "when the business closes."
-            )
-
+        stock = get_stock(today)
+        expenses_today = get_expenses(today, today)
     except Exception as exc:
-        st.error(f"Dashboard could not load all business records: {exc}")
+        fail(f"Could not load today's records: {friendly_error(exc)}")
         st.stop()
 
-    # The single most useful thing to do right now.
-    if not preparations:
-        next_page = "Preparation"
-        next_label = "Record today's prepared stock"
-    elif closed_products == products_to_close:
-        next_page = "Expenses"
-        next_label = "Record today's expenses"
+    all_closed = bool(stock) and all(r["closed"] for r in stock)
+    closed_count = sum(1 for r in stock if r["closed"])
+
+    if not stock:
+        warn("Today's stock is not prepared yet. The Sales Counter cannot sell anything until it is.")
+        next_page, next_label = "Preparation", "Prepare today's stock"
+    elif all_closed:
+        ok("Stock is closed for today.")
+        if not expenses_today:
+            next_page, next_label = "Expenses", "Log today's expenses"
+        else:
+            next_page, next_label = "Leftovers", "Review today's closing summary"
+    elif now_hour < OPENING_HOUR or now_hour < BUSINESS_DAY_START_HOUR:
+        note("Stock is prepared. Sales open at 6:00 PM.")
+        next_page, next_label = "Sales", "Review today's sales"
     else:
-        next_page = "Sales"
-        next_label = "Review today's sales"
+        note("Open for sales. Close the stock when you stop selling.")
+        next_page, next_label = "Leftovers", "Close stock"
 
-    # ------------------------- HERO -------------------------
+    st.button(next_label, key="overview_next_step", type="primary",
+              on_click=go_to_page, args=(next_page,))
 
-    _hour = datetime.now().hour
-    greeting = "Good morning" if _hour < 12 else "Good afternoon" if _hour < 18 else "Good evening"
-    hero_name = html.escape(str(display_name))
+    stock_watch()
 
-    st.markdown(
-        f"<style>:root{{--hero-img:{_img_css_url('assets/hero_bbq.jpg')};}}</style>",
-        unsafe_allow_html=True,
-    )
-
-    st.markdown(
-        f"""
-        <div class="hero">
-            <p class="hero-greet">{greeting}, <strong>{hero_name}</strong></p>
-            <h1 class="hero-title">{logo_img("hero-logo", 88)}<span>SizzleLog</span></h1>
-            <p>{today.strftime("%A, %B %d, %Y")}</p>
-            <p class="hero-status">
-                <strong>{business_status}</strong>
-                <br>{status_message}
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.button(
-        f"Next step: {next_label}  →",
-        key="overview_next_step",
-        type="primary",
-        on_click=go_to_page,
-        args=(next_page,),
-    )
-
-    # ------------------------- BUSINESS SUMMARY (LIVE) -------------------------
-
-    st.subheader("Business Summary")
-    st.caption(
-        "These figures come straight from your records and refresh by themselves. "
-        "Prepare stock, make a sale or log an expense and they update."
-    )
+    st.subheader("Business summary")
     business_summary()
 
-    st.divider()
-
-    # ------------------------- TODAY'S ROUTINE -------------------------
-
-    st.subheader("Today's Routine")
-    st.caption("Work through these in order. Each card shows where that step stands.")
-
-    prep_col, sales_col, closing_col = st.columns(3)
-
-    with prep_col:
+    st.subheader("Today's routine")
+    c1, c2, c3 = st.columns(3)
+    with c1:
         with st.container(border=True):
-            st.markdown("### 1 · Prepare Stock")
-            st.metric("Products Prepared", f"{prepared_product_count}")
-            st.metric("Total Pieces", f"{prepared_total:,}")
-
-            if not preparations:
-                st.warning("Not started yet.")
-            else:
-                st.success("Recorded for today.")
-
-            st.button(
-                f"Go to {PAGE_TITLES['Preparation']}",
-                key="overview_preparation",
-                use_container_width=True,
-                on_click=go_to_page,
-                args=("Preparation",),
-            )
-
-    with sales_col:
+            st.markdown("**1. Prepare stock**")
+            st.metric("Products prepared", f"{len(stock)}")
+            st.caption(f"{sum(r['prepared'] for r in stock):,} pieces in total" if stock else "Not started")
+            st.button("Open Prepare Stock", key="overview_preparation", use_container_width=True,
+                      on_click=go_to_page, args=("Preparation",))
+    with c2:
         with st.container(border=True):
-            st.markdown("### 2 · Sales Counter")
-            st.metric("Pieces Sold", f"{total_sold:,}")
-            st.metric("Expected Remaining", f"{expected_remaining:,}")
-
-            if current_hour < 18:
-                st.info("Sales counter opens at 6:00 PM.")
-            else:
-                st.success("Sales are open.")
-
-            st.button(
-                f"Go to {PAGE_TITLES['Sales']}",
-                key="overview_sales",
-                use_container_width=True,
-                on_click=go_to_page,
-                args=("Sales",),
-            )
-
-    with closing_col:
+            st.markdown("**2. Sell**")
+            st.metric("Pieces sold", f"{sum(r['sold'] for r in stock):,}")
+            st.caption(f"{sum(max(r['remaining'], 0) for r in stock):,} pieces still to sell")
+            st.button("Open Sales", key="overview_sales", use_container_width=True,
+                      on_click=go_to_page, args=("Sales",))
+    with c3:
         with st.container(border=True):
-            st.markdown("### 3 · Close Stock")
-            st.metric("Products Closed", f"{closed_products} / {products_to_close}")
-            st.metric(
-                "Actual Leftovers",
-                f"{actual_leftovers:,}" if leftover_map else "Not recorded yet",
-            )
+            st.markdown("**3. Close stock**")
+            st.metric("Products closed", f"{closed_count} of {len(stock)}")
+            st.caption("All closed" if all_closed else ("Waiting for stock" if not stock else "Still open"))
+            st.button("Open Close Stock", key="overview_closing", use_container_width=True,
+                      on_click=go_to_page, args=("Leftovers",))
 
-            if not preparations:
-                st.warning("Waiting for preparation records.")
-            elif closed_products == products_to_close:
-                st.success("All products have closing records.")
-            else:
-                st.warning(
-                    f"{products_to_close - closed_products} product(s) "
-                    "still need closing."
-                )
+    st.button("Log an expense", key="overview_expenses", on_click=go_to_page, args=("Expenses",))
 
-            st.button(
-                f"Go to {PAGE_TITLES['Leftovers']}",
-                key="overview_closing",
-                use_container_width=True,
-                on_click=go_to_page,
-                args=("Leftovers",),
-            )
-
-    st.button(
-        "💰 Record an Expense",
-        key="overview_expenses",
-        on_click=go_to_page,
-        args=("Expenses",),
-    )
-
-    st.divider()
-
-    # ------------------------- YESTERDAY'S PERFORMANCE -------------------------
-
-    with st.expander(
-        f"📊 Previous Business Day ({yesterday.strftime('%B %d, %Y')})",
-        expanded=False,
-    ):
-        st.caption(
-            "These are yesterday's records. They are shown separately "
-            "and are not included in today's totals."
-        )
-
-        y1, y2, y3, y4 = st.columns(4)
-
-        y1.metric(
-            "Yesterday's Sales",
-            money(yesterday_sales_total),
-        )
-
-        y2.metric(
-            "Yesterday's Expenses",
-            money(yesterday_expense_total),
-        )
-
-        y3.metric(
-            "Transactions",
-            f"{len(sales_yesterday):,}",
-        )
-
-        y4.metric(
-            "Pieces Sold",
-            f"{sum(int(item['quantity_sold']) for item in yesterday_items):,}",
-        )
-
-        if not sales_yesterday and not expenses_yesterday:
-            st.info("No sales or expenses were recorded yesterday.")
-
-
-
-# ------------------------- PRODUCTS -------------------------
-
-elif selected_page == "Products":
-    page_header(
-        "Manage",
-        "Products",
-        "Manage registered products, selling prices, and reference information.",
-    )
-
-    if not require_owner(user):
-        st.stop()
-
+    # ---- best sellers this week ----
+    week_start = today - timedelta(days=today.weekday())
     try:
-        categories = get_categories()
-        products = get_products()
-
+        week_lines = get_sale_lines(week_start, today)
+        previous = get_financials(yesterday, yesterday)
     except Exception as exc:
-        st.error(f"Could not load products or categories: {exc}")
+        fail(f"Could not load weekly figures: {friendly_error(exc)}")
         st.stop()
 
-    if not categories:
-        st.error(
-            "No product categories are visible. "
-            "Check the item_categories SELECT policy in Supabase."
-        )
-        st.stop()
-
-    category_lookup = {
-        int(c["category_id"]): c["category_name"]
-        for c in categories
-    }
-
-    category_name_to_id = {
-        c["category_name"]: int(c["category_id"])
-        for c in categories
-    }
-
-    # ------------------------- PRODUCT SUMMARY -------------------------
-
-    col1, col2 = st.columns(2)
-
-    col1.metric("Registered Products", len(products))
-    col2.metric("Product Categories", len(categories))
-
-    st.caption(
-        "Selling prices are managed here by the owner. "
-        "Reference leftover quantities are not actual daily stock."
-    )
-
-    st.divider()
-
-    # ------------------------- ADD PRODUCT -------------------------
-
-    with st.expander("➕ Add a Product", expanded=False):
-
-        with st.form("add_product_form", clear_on_submit=True):
-
-            chosen_category = st.selectbox(
-                "Product Category",
-                list(category_name_to_id.keys()),
-            )
-
-            item_name = st.text_input(
-                "Product Name",
-                placeholder="Enter the product name",
-            )
-
-            price = st.number_input(
-                "Selling Price (₱)",
-                min_value=0.01,
-                value=1.00,
-                step=1.00,
-                format="%.2f",
-            )
-
-            st.markdown("**Leftover Reference Quantities**")
-
-            st.caption(
-                "These are reference figures only. "
-                "Actual daily leftovers are recorded under Close Stock."
-            )
-
-            busy_leftovers = st.number_input(
-                "Busy Day Leftovers (Reference)",
-                min_value=0,
-                value=0,
-                step=1,
-            )
-
-            usual_leftovers = st.number_input(
-                "Non-Busy Day Leftovers (Reference)",
-                min_value=0,
-                value=0,
-                step=1,
-            )
-
-            status = st.text_input(
-                "Sales Status",
-                value="Regular",
-                help="Example: Regular, Always Sold Out, Moderate Leftover / Saved.",
-            )
-
-            add_product = st.form_submit_button(
-                "Save New Product",
-                type="primary",
-                use_container_width=True,
-            )
-
-        if add_product:
-
-            if not item_name.strip():
-                st.warning("Enter a product name.")
-
-            elif price <= 0:
-                st.warning("Selling price must be greater than zero.")
-
-            else:
-                try:
-                    category_id = category_name_to_id[chosen_category]
-
-                    same_category_ids = [
-                        int(p["product_id"])
-                        for p in products
-                        if int(p["category_id"]) == category_id
-                    ]
-
-                    next_id = max(same_category_ids, default=0) + 1
-
-                    db.table("products").insert({
-                        "product_id": next_id,
-                        "category_id": category_id,
-                        "item_description": item_name.strip(),
-                        "selling_price": price,
-                        "busy_day_leftovers_qty": int(busy_leftovers),
-                        "non_busy_day_leftovers_qty": int(usual_leftovers),
-                        "sales_status": status.strip() or "Regular",
-                    }).execute()
-
-                    st.success("New product added successfully.")
-                    st.rerun()
-
-                except Exception as exc:
-                    st.error(f"Could not add product: {exc}")
-
-    # ------------------------- PRODUCT LIST -------------------------
-
-    st.subheader("Product List")
-
-    search = st.text_input(
-        "Search Products",
-        placeholder="Type a product name...",
-    )
-
-    filter_options = ["All Categories"] + list(category_lookup.values())
-
-    chosen_filter = st.selectbox(
-        "Filter by Category",
-        filter_options,
-    )
-
-    filtered = products.copy()
-
-    if search.strip():
-        filtered = [
-            p for p in filtered
-            if search.lower() in (
-                p.get("item_description") or ""
-            ).lower()
-        ]
-
-    if chosen_filter != "All Categories":
-        selected_category_id = next(
-            key for key, value in category_lookup.items()
-            if value == chosen_filter
-        )
-
-        filtered = [
-            p for p in filtered
-            if int(p["category_id"]) == selected_category_id
-        ]
-
-    if not filtered:
-        st.info("No products match your search.")
-
+    st.subheader("Best sellers this week")
+    if not week_lines:
+        st.caption("No sales yet this week.")
     else:
-        display_rows = []
-
-        for p in filtered:
-            display_rows.append({
-                "Category": category_lookup.get(
-                    int(p["category_id"]),
-                    "Unknown",
-                ),
-                "Product": p["item_description"],
-                "Selling Price": money(p["selling_price"]),
-                "Busy Day Leftovers (Reference)": int(
-                    p.get("busy_day_leftovers_qty") or 0
-                ),
-                "Non-Busy Day Leftovers (Reference)": int(
-                    p.get("non_busy_day_leftovers_qty") or 0
-                ),
-                "Sales Status": p.get("sales_status") or "",
-            })
-
+        by_product = {}
+        for l in week_lines:
+            row = by_product.setdefault(l["product"], {"Product": l["product"], "Pieces sold": 0, "Sales": 0.0})
+            row["Pieces sold"] += l["quantity"]
+            row["Sales"] += l["subtotal"]
+        top = sorted(by_product.values(), key=lambda r: -r["Pieces sold"])[:5]
         st.dataframe(
-            display_rows,
-            use_container_width=True,
-            hide_index=True,
+            top, use_container_width=True, hide_index=True,
+            column_config={"Sales": st.column_config.NumberColumn(format="₱%.2f")},
         )
 
-    st.caption(f"Showing {len(filtered)} of {len(products)} registered products.")
+    with st.expander(f"Previous business day ({short_date(yesterday)})"):
+        y1, y2, y3, y4 = st.columns(4)
+        y1.metric("Sales", money(previous["sales_total"]))
+        y2.metric("Expenses", money(previous["expenses_total"]))
+        y3.metric("Net earnings", money(previous["net"]))
+        y4.metric("Pieces sold", f"{previous['units_sold']:,}")
+        if not previous["transactions"] and not previous["expense_count"]:
+            st.caption("No sales or expenses were recorded.")
 
-    st.divider()
-
-    # ------------------------- EDIT PRODUCT -------------------------
-
-    st.subheader("Edit Product")
-
-    if not products:
-        st.info("No products are available to edit.")
-
-    else:
-        product_options = {
-            (
-                f'{p["item_description"]} | '
-                f'{category_lookup.get(int(p["category_id"]), "Unknown")} '
-                f'(ID {p["product_id"]})'
-            ): (
-                int(p["category_id"]),
-                int(p["product_id"]),
-                p,
-            )
-            for p in products
-        }
-
-        chosen_product_label = st.selectbox(
-            "Choose a Product to Edit",
-            list(product_options.keys()),
-        )
-
-        cat_id, prod_id, chosen_product = product_options[
-            chosen_product_label
-        ]
-
-        st.caption(
-            "Changes made here affect the product's registered information. "
-            "Daily preparation and stock closing records are separate."
-        )
-
-        with st.form("edit_product_form"):
-
-            edit_name = st.text_input(
-                "Product Name",
-                value=chosen_product["item_description"],
-            )
-
-            edit_price = st.number_input(
-                "Selling Price (₱)",
-                min_value=0.01,
-                value=max(
-                    as_float(chosen_product["selling_price"]),
-                    0.01,
-                ),
-                step=1.00,
-                format="%.2f",
-            )
-
-            st.markdown("**Leftover Reference Quantities**")
-
-            edit_busy_leftovers = st.number_input(
-                "Busy Day Leftovers (Reference)",
-                min_value=0,
-                value=int(
-                    chosen_product.get("busy_day_leftovers_qty") or 0
-                ),
-                step=1,
-            )
-
-            edit_leftovers = st.number_input(
-                "Non-Busy Day Leftovers (Reference)",
-                min_value=0,
-                value=int(
-                    chosen_product.get("non_busy_day_leftovers_qty") or 0
-                ),
-                step=1,
-            )
-
-            edit_status = st.text_input(
-                "Sales Status",
-                value=chosen_product.get("sales_status") or "",
-            )
-
-            save_edit = st.form_submit_button(
-                "Update Product",
-                type="primary",
-                use_container_width=True,
-            )
-
-        if save_edit:
-
-            if not edit_name.strip():
-                st.warning("Product name cannot be empty.")
-
-            elif edit_price <= 0:
-                st.warning("Selling price must be greater than zero.")
-
-            else:
-                try:
-                    db.table("products").update({
-                        "item_description": edit_name.strip(),
-                        "selling_price": edit_price,
-                        "busy_day_leftovers_qty": int(
-                            edit_busy_leftovers
-                        ),
-                        "non_busy_day_leftovers_qty": int(
-                            edit_leftovers
-                        ),
-                        "sales_status": edit_status.strip(),
-                    }).eq(
-                        "category_id", cat_id
-                    ).eq(
-                        "product_id", prod_id
-                    ).execute()
-
-                    st.success("Product information updated.")
-                    st.rerun()
-
-                except Exception as exc:
-                    st.error(f"Could not update product: {exc}")
-
-        picked = delete_panel(
-            "del_product",
-            "Delete this product",
-            {f'{chosen_product["item_description"]} (ID {prod_id})': (cat_id, prod_id)},
-            "Only products that were never prepared can be deleted. Once a product has "
-            "preparation records, deleting it would break your history.",
-        )
-        if picked:
-            try:
-                used = query_rows(
-                    "preparations", "preparation_id",
-                    category_id=picked[0], product_id=picked[1],
-                )
-            except Exception as exc:
-                st.error(f"Could not check this product before deleting: {exc}")
-            else:
-                if used:
-                    st.error(
-                        f"This product has {len(used)} preparation record(s) in your history, "
-                        "so it can't be deleted. Keep it, or edit its details above."
-                    )
-                else:
-                    ok, message = delete_row(
-                        "products", {"category_id": picked[0], "product_id": picked[1]}, "the product"
-                    )
-                    if ok:
-                        flash("Product deleted.")
-                        st.rerun()
-                    else:
-                        st.error(message)
-
-
-
-# ------------------------- SALES POS -------------------------
+# ------------------------- SALES -------------------------
 
 elif selected_page == "Sales":
-    # The owner lands on the item-level breakdown; the counter is one click away.
     owner_view = (
-        st.session_state.get("owner_sales_view", "Sales Breakdown")
-        if role == "owner" else "Sales Counter"
+        st.session_state.get("owner_sales_view", "Sales Breakdown") if is_owner else "Sales Counter"
     )
-
     if owner_view == "Sales Breakdown":
-        page_header(
-            "Daily routine, step 2 of 3",
-            "Sales",
-            "See which products were sold, how many units, at what price and when.",
-        )
+        page_header("Sales", "See which products sold, how many, at what price and when.")
     else:
-        page_header(
-            "Daily routine, step 2 of 3" if role == "owner" else "Cashier",
-            "Sales Counter",
-            "Create customer orders, collect cash, and issue receipts.",
-        )
+        page_header("Sales Counter", "Tap a product to add it to the order. Payment is cash only.")
 
-    if role == "owner":
-        st.radio(
-            "View",
-            ["Sales Breakdown", "Sales Counter"],
-            horizontal=True,
-            key="owner_sales_view",
-            label_visibility="collapsed",
-        )
+    if is_owner:
+        st.radio("View", ["Sales Breakdown", "Sales Counter"], horizontal=True,
+                 key="owner_sales_view", label_visibility="collapsed")
         if owner_view == "Sales Breakdown":
             render_sales_breakdown()
             st.stop()
 
-    # Load today's stock and sales information
+    today = business_today()
     try:
-        preparations = get_today_preparations()
-        products_map = get_product_map()
-        categories = get_categories()
-
-        category_map = {
-            int(c["category_id"]): c["category_name"]
-            for c in categories
-        }
-
-        prep_ids = [int(p["preparation_id"]) for p in preparations]
-        sold_map = get_sold_quantities(prep_ids)
-        leftover_map = get_leftover_map(prep_ids)
-
+        stock = get_stock(today)
     except Exception as exc:
-        st.error(f"Could not load today's POS information: {exc}")
+        fail(f"Could not load today's stock: {friendly_error(exc)}")
         st.stop()
 
-    # Calculate currently available products
-    available_items = []
-    sold_out_items = []
+    open_rows = [r for r in stock if not r["closed"]]
+    day_closed = bool(stock) and not open_rows
+    cart = st.session_state.setdefault("cart", {})
+    stock_by_id = {r["preparation_id"]: r for r in open_rows}
 
-    for prep in preparations:
-        prep_id = int(prep["preparation_id"])
-        key = (int(prep["category_id"]), int(prep["product_id"]))
+    # Drop cart lines whose product was closed or removed in the meantime.
+    for pid in [p for p in cart if p not in stock_by_id]:
+        cart.pop(pid, None)
 
-        product = products_map.get(key)
-
-        if not product or prep_id in leftover_map:
-            continue
-
-        prepared_qty = int(prep["quantity_prepared"])
-        sold_qty = sold_map.get(prep_id, 0)
-        available = prepared_qty - sold_qty
-
-        entry = {
-            "preparation_id": prep_id,
-            "category": category_map.get(key[0], "Uncategorized"),
-            "name": product["item_description"],
-            "price": as_float(product["selling_price"]),
-            "available": max(available, 0),
-        }
-
-        if available > 0:
-            available_items.append(entry)
-        else:
-            sold_out_items.append(entry)
-
-    day_closed = bool(preparations) and all(
-        int(p["preparation_id"]) in leftover_map for p in preparations
-    )
-
-    # Initialize cart
-    if "cart" not in st.session_state:
-        st.session_state["cart"] = {}
-
-    cart = st.session_state["cart"]
-
-    # ------------------------- COUNTER STATUS -------------------------
-
-    total_available = sum(item["available"] for item in available_items)
-    in_order = sum(int(item["quantity"]) for item in cart.values())
-
+    in_order = sum(int(i["quantity"]) for i in cart.values())
     st.markdown(
-        f'<p class="pos-status"><strong>{len(available_items)}</strong> products and '
-        f'<strong>{total_available:,}</strong> pieces in stock'
-        f' &nbsp;|&nbsp; <strong>{in_order}</strong> in the current order</p>',
+        f'<p class="pos-status"><strong>{sum(1 for r in open_rows if r["remaining"] > 0)}</strong> products and '
+        f'<strong>{sum(max(r["remaining"], 0) for r in open_rows):,}</strong> pieces in stock. '
+        f'<strong>{in_order}</strong> in the current order.</p>',
         unsafe_allow_html=True,
     )
+    if open_rows and not day_closed:
+        stock_alerts(stock)
 
     products_col, order_col = st.columns([3, 2], gap="large")
 
     with products_col:
-        # ------------------------- ADD PRODUCTS -------------------------
-
-        st.subheader("Products")
-        st.caption("Tap a product to add one piece to the order.")
-
         if day_closed:
-            st.success(
-                "Sales are closed for today. The leftovers were saved "
-                "and the owner can review them under Close Stock."
-            )
-        elif not available_items and not sold_out_items:
-            st.info(
-                "No prepared products are currently available. "
-                "The owner must record today's preparation first."
-            )
-            if role == "owner":
-                st.button(
-                    f"Go to {PAGE_TITLES['Preparation']}",
-                    key="sales_to_prep",
-                    type="primary",
-                    on_click=go_to_page,
-                    args=("Preparation",),
-                )
-
+            ok("Sales are closed for today. The leftovers were saved.")
+        elif not stock:
+            note("Nothing is prepared for today yet. The owner must prepare today's stock first.")
+            if is_owner:
+                st.button("Go to Prepare Stock", key="sales_to_prep", type="primary",
+                          on_click=go_to_page, args=("Preparation",))
         else:
-            # ---------------- CATEGORY BUTTONS ----------------
-
-            available_categories = sorted({
-                item["category"] for item in available_items + sold_out_items
-            })
-
-            category_options = ["All Products"] + available_categories
-
-            if "pos_category_filter" not in st.session_state:
-                st.session_state["pos_category_filter"] = "All Products"
-
+            categories_open = sorted({r["category"] for r in open_rows})
+            category_options = ["All products"] + categories_open
+            if st.session_state.get("pos_category_filter") not in category_options:
+                st.session_state["pos_category_filter"] = "All products"
             selected_category = st.session_state["pos_category_filter"]
 
-            category_columns = st.columns(3)
+            for start in range(0, len(category_options), 4):
+                chunk = category_options[start:start + 4]
+                cols = st.columns(len(chunk))
+                for offset, (col, category) in enumerate(zip(cols, chunk)):
+                    col.button(
+                        category, key=f"category_btn_{start + offset}", use_container_width=True,
+                        type="primary" if selected_category == category else "secondary",
+                        on_click=set_category, args=(category,),
+                    )
 
-            for index, category in enumerate(category_options):
-                with category_columns[index % 3]:
-                    is_selected = selected_category == category
+            displayed = [
+                r for r in open_rows
+                if selected_category == "All products" or r["category"] == selected_category
+            ]
+            tile_cols = st.columns(3)
+            for index, item in enumerate(displayed):
+                pid = item["preparation_id"]
+                in_cart = int(cart.get(pid, {}).get("quantity", 0))
+                available = max(item["remaining"], 0)
+                left_for_cart = available - in_cart
 
-                    if st.button(
-                        category,
-                        key=f"category_btn_{index}",
-                        use_container_width=True,
-                        type="primary" if is_selected else "secondary",
-                    ):
-                        st.session_state["pos_category_filter"] = category
-                        st.rerun()
-
-            selected_category = st.session_state["pos_category_filter"]
-
-            # ---------------- FILTER PRODUCTS ----------------
-
-            if selected_category == "All Products":
-                displayed_items = available_items + sold_out_items
-            else:
-                displayed_items = [
-                    item for item in available_items + sold_out_items
-                    if item["category"] == selected_category
-                ]
-
-            st.divider()
-
-            # ---------------- PRODUCT CARDS ----------------
-
-            product_columns = st.columns(3)
-
-            for index, item in enumerate(displayed_items):
-                prep_id = item["preparation_id"]
-
-                current_cart_qty = int(
-                    cart.get(prep_id, {}).get("quantity", 0)
-                )
-
-                remaining_for_cart = (
-                    item["available"] - current_cart_qty
-                )
-
-                column = product_columns[index % 3]
-
-                is_sold_out = item["available"] <= 0
-
-                if is_sold_out:
+                if available <= 0:
                     tile_state, stock_text = " sold-out", "Sold out"
-                elif remaining_for_cart <= 0:
+                elif left_for_cart <= 0:
                     tile_state, stock_text = " in-cart", "All of it is in the order"
-                elif item["available"] <= 5:
-                    tile_state, stock_text = " low" + (" in-cart" if current_cart_qty else ""), f'Only {item["available"]} left'
+                elif item["level"] == "Low":
+                    tile_state, stock_text = " low" + (" in-cart" if in_cart else ""), f"Only {available} left"
                 else:
-                    tile_state = " in-cart" if current_cart_qty else ""
-                    stock_text = f'{item["available"]} left'
+                    tile_state, stock_text = (" in-cart" if in_cart else ""), f"{available} left"
 
-                in_order_html = (
-                    f'<div class="sales-product-cart">In order: {current_cart_qty}</div>'
-                    if current_cart_qty else ""
-                )
-
-                with column:
-                    with st.container(key=f"tile_{prep_id}"):
+                badge = f'<div class="sales-product-cart">In order: {in_cart}</div>' if in_cart else ""
+                with tile_cols[index % 3]:
+                    with st.container(key=f"tile_{pid}"):
                         st.markdown(
-                            f"""
-                            <div class="sales-product-card{tile_state}">
-                                <div class="sales-product-name">{html.escape(str(item["name"]))}</div>
-                                <div class="sales-product-price">{money(item["price"])}</div>
-                                <div class="sales-product-stock">{stock_text}</div>
-                                {in_order_html}
-                            </div>
-                            """,
+                            f'<div class="sales-product-card{tile_state}">'
+                            f'<div class="sales-product-name">{html.escape(item["name"])}</div>'
+                            f'<div class="sales-product-price">{money(item["price"])}</div>'
+                            f'<div class="sales-product-stock">{stock_text}</div>{badge}</div>',
                             unsafe_allow_html=True,
                         )
-
-                        if st.button(
-                            f'Add {item["name"]}',
-                            key=f"add_product_{prep_id}",
-                            use_container_width=True,
-                            disabled=remaining_for_cart <= 0,
-                        ):
-                            cart[prep_id] = {
-                                "preparation_id": prep_id,
-                                "name": item["name"],
-                                "category": item["category"],
-                                "unit_price": item["price"],
-                                "quantity": current_cart_qty + 1,
-                            }
-
-                            st.session_state["cart"] = cart
-                            st.rerun()
-
-            st.caption("Change quantities in the order on the right.")
-
-        if role != "owner" and preparations and not day_closed:
+                        st.button(
+                            f'Add {item["name"]}', key=f"add_product_{pid}", use_container_width=True,
+                            disabled=left_for_cart <= 0,
+                            on_click=add_to_cart,
+                            args=(pid, item["name"], item["category"], item["price"], available),
+        )
+# ---- helper: end of sales ----
+        if not is_owner and stock and not day_closed:
             st.divider()
             with st.container(key="end_sales"):
                 st.subheader("End of sales")
-                st.caption(
-                    "Press this when you stop selling for the day. Whatever is not sold "
-                    "is saved as the leftover for each product."
-                )
-
+                st.caption("Press this when you stop selling. The pieces not sold are saved as leftovers.")
                 if cart:
-                    st.warning("Finish or clear the current order first.")
+                    warn("Finish or clear the current order first.")
                 elif not st.session_state.get("confirm_end_sales"):
                     if st.button("End sales for today", key="end_sales_start", use_container_width=True):
                         st.session_state["confirm_end_sales"] = True
                         st.rerun()
                 else:
-                    st.warning(
-                        "This stops all sales for today. Only the owner can undo it. Are you sure?"
-                    )
-                    yes_col, no_col = st.columns(2)
-
+                    warn("This stops all sales for today. Only the owner can undo it. Are you sure?")
+                    no_col, yes_col = st.columns(2)
                     if no_col.button("Cancel", key="end_sales_cancel", use_container_width=True):
                         st.session_state.pop("confirm_end_sales", None)
                         st.rerun()
-
-                    if yes_col.button("Yes, end sales", key="end_sales_confirm", type="primary", use_container_width=True):
+                    if yes_col.button("Yes, end sales", key="end_sales_confirm", type="primary",
+                                      use_container_width=True):
                         try:
-                            ids = [int(p["preparation_id"]) for p in preparations]
-                            sold_now = get_sold_quantities(ids, fresh=True)
-                            closed_now = get_leftover_map(ids, fresh=True)
+                            fresh = get_stock(today, fresh=True)
                             rows = [
                                 {
-                                    "preparation_id": int(p["preparation_id"]),
-                                    "quantity_remaining": max(
-                                        int(p["quantity_prepared"]) - sold_now.get(int(p["preparation_id"]), 0), 0
-                                    ),
+                                    "preparation_id": r["preparation_id"],
+                                    "quantity_remaining": max(r["remaining"], 0),
                                     "recorded_by": user["user_id"],
                                     "notes": "Closed by helper at end of sales",
                                 }
-                                for p in preparations
-                                if int(p["preparation_id"]) not in closed_now
+                                for r in fresh if not r["closed"]
                             ]
                             if rows:
                                 db.table("leftovers").insert(rows).execute()
@@ -1904,973 +1411,525 @@ elif selected_page == "Sales":
                             flash("Sales ended for today. The leftovers were saved.")
                             st.rerun()
                         except Exception as exc:
-                            st.error(f"Could not end sales: {exc}")
+                            fail(f"Could not end sales: {friendly_error(exc)}")
 
     with order_col:
-        # ------------------------- CURRENT ORDER -------------------------
+        with st.container(key="order_panel"):
+            receipt = st.session_state.get("last_receipt")
 
-        st.subheader("Current order")
-        st.caption(f"Cashier: {display_name}  |  Payment: cash only")
-
-        cart = st.session_state.get("cart", {})
-
-        if not cart:
-            st.info("The order is empty. Tap a product to start.")
-        else:
-            cart_total = sum(
-                int(item["quantity"]) * float(item["unit_price"])
-                for item in cart.values()
-            )
-
-            for prep_id, item in list(cart.items()):
-                current_qty = int(item["quantity"])
-
-                # Show current stock availability
-                current_stock = next(
-                    (
-                        p["available"]
-                        for p in available_items
-                        if p["preparation_id"] == prep_id
-                    ),
-                    0,
+            if st.session_state.get("just_sold") and receipt:
+                st.markdown(
+                    f'<div class="sale-done"><div class="sale-done-title">Sale #{receipt["sale_id"]} saved</div>'
+                    f'<div class="sale-done-change">Change {money(receipt["change"])}</div>'
+                    f'<div class="sale-done-sub">Total {money(receipt["total"])} · '
+                    f'cash {money(receipt["cash"])}</div></div>',
+                    unsafe_allow_html=True,
                 )
 
-                with st.container(border=True):
-                    col_name, col_qty, col_remove = st.columns([2.2, 2.4, 0.9], vertical_alignment="center")
+            st.subheader("Current order")
 
-                    with col_name:
+            if not cart:
+                st.caption("The order is empty. Tap a product to start.")
+            else:
+                for pid, item in list(cart.items()):
+                    qty = int(item["quantity"])
+                    available = max(stock_by_id[pid]["remaining"], 0)
+                    with st.container(border=True):
                         st.markdown(
-                            f'<p class="cart-label">{html.escape(item["name"])}</p>'
-                            f'<p class="cart-sub">{money(item["unit_price"])} each · '
-                            f'{money(current_qty * float(item["unit_price"]))}</p>',
+                            f'<p class="cart-label">{html.escape(item["name"])}'
+                            f'<span class="cart-line">{money(qty * float(item["unit_price"]))}</span></p>'
+                            f'<p class="cart-sub">{money(item["unit_price"])} each</p>',
                             unsafe_allow_html=True,
                         )
+                        b1, b2, b3, b4, b5 = columns_centered([1, 1, 1, 1, 1.3])
+                        b1.button("−", key=f"dec_{pid}", use_container_width=True,
+                                  on_click=change_cart_qty, args=(pid, -1, available))
+                        b2.markdown(f'<div class="qty-num">{qty}</div>', unsafe_allow_html=True)
+                        b3.button("+", key=f"inc_{pid}", use_container_width=True,
+                                  disabled=qty >= available,
+                                  on_click=change_cart_qty, args=(pid, 1, available))
+                        b4.button("+5", key=f"inc5_{pid}", use_container_width=True,
+                                  disabled=qty >= available,
+                                  on_click=change_cart_qty, args=(pid, 5, available))
+                        b5.button("Remove", key=f"remove_cart_{pid}", use_container_width=True,
+                                  on_click=remove_from_cart, args=(pid,))
 
-                    with col_qty:
-                        b_minus, b_qty, b_plus = st.columns([1, 1, 1], vertical_alignment="center")
-                        minus = b_minus.button("−", key=f"dec_{prep_id}", use_container_width=True)
-                        b_qty.markdown(f'<div class="qty-num">{current_qty}</div>', unsafe_allow_html=True)
-                        plus = b_plus.button(
-                            "+",
-                            key=f"inc_{prep_id}",
-                            use_container_width=True,
-                            disabled=current_qty >= current_stock,
-                        )
-
-                    with col_remove:
-                        remove_item = st.button("✕", key=f"remove_cart_{prep_id}", use_container_width=True)
-
-                new_qty = current_qty - 1 if minus else current_qty + 1 if plus else current_qty
-
-                if remove_item or new_qty == 0:
-                    cart.pop(prep_id, None)
-                    st.session_state.pop(f"cart_qty_{prep_id}", None)
-                    st.session_state["cart"] = cart
-                    st.rerun()
-
-                elif new_qty != current_qty:
-                    cart[prep_id]["quantity"] = int(new_qty)
-                    st.session_state["cart"] = cart
-                    st.rerun()
-
-                if current_qty > current_stock:
-                    st.warning(
-                        f'{item["name"]}: Only {current_stock} piece(s) '
-                        "are currently available. Adjust the quantity."
-                    )
-
-            # Recalculate total after any cart changes
-            cart = st.session_state.get("cart", {})
-
-            cart_total = sum(
-                int(item["quantity"]) * float(item["unit_price"])
-                for item in cart.values()
-            )
-
-            st.divider()
-
-            st.markdown(
-                f'<p class="order-total-label">Total for {sum(int(i["quantity"]) for i in cart.values())} pieces</p>'
-                f'<p class="order-total">{money(cart_total)}</p>',
-                unsafe_allow_html=True,
-            )
-
-            if st.button("Clear order", use_container_width=True):
-                for prep_id in cart:
-                    st.session_state.pop(f"cart_qty_{prep_id}", None)
-
-                st.session_state["cart"] = {}
-                st.rerun()
-
-            # ------------------------- PAYMENT -------------------------
-
-            st.divider()
-            st.subheader("Cash payment")
-
-            cash_key = f"cashin_{cart_total:.2f}"
-
-            if cash_key not in st.session_state:
-                st.session_state[cash_key] = float(cart_total)
-
-            def set_cash(amount):
-                st.session_state[cash_key] = float(amount)
-
-            quick_cash = st.columns(5)
-            quick_cash[0].button("Exact", key="cash_exact", use_container_width=True,
-                                 on_click=set_cash, args=(cart_total,))
-            for col, amount in zip(quick_cash[1:], (50, 100, 500, 1000)):
-                col.button(f"₱{amount}", key=f"cash_{amount}", use_container_width=True,
-                           on_click=set_cash, args=(amount,))
-
-            with st.form("checkout_form"):
-                cash_received = st.number_input(
-                    "Cash received (₱)",
-                    min_value=0.0,
-                    step=1.0,
-                    format="%.2f",
-                    key=cash_key,
+                cart_total = sum(int(i["quantity"]) * float(i["unit_price"]) for i in cart.values())
+                st.markdown(
+                    f'<p class="order-total-label">Total for {pieces(sum(int(i["quantity"]) for i in cart.values()))}</p>'
+                    f'<p class="order-total">{money(cart_total)}</p>',
+                    unsafe_allow_html=True,
                 )
 
-                change_preview = cash_received - cart_total
+                cash_key = f"cashin_{cart_total:.2f}"
+                if cash_key not in st.session_state:
+                    st.session_state[cash_key] = float(cart_total)
 
+                st.markdown('<p class="field-label">Cash received</p>', unsafe_allow_html=True)
+                bills = [b for b in (20, 50, 100, 200, 500, 1000) if b >= cart_total][:4]
+                quick = st.columns(1 + len(bills))
+                quick[0].button("Exact", key="cash_exact", use_container_width=True,
+                                on_click=set_cash, args=(cash_key, cart_total))
+                for col, amount in zip(quick[1:], bills):
+                    col.button(f"₱{amount}", key=f"cash_{amount}", use_container_width=True,
+                               on_click=set_cash, args=(cash_key, amount))
+
+                cash_received = st.number_input(
+                    "Cash received (₱)", min_value=0.0, step=1.0, format="%.2f", key=cash_key,
+                    label_visibility="collapsed",
+                )
+                change_amount = cash_received - cart_total
                 p1, p2 = st.columns(2)
                 p1.metric("Amount due", money(cart_total))
-                p2.metric(
-                    "Change",
-                    money(max(change_preview, 0)),
-                )
+                p2.metric("Change", money(max(change_amount, 0)) if change_amount >= 0 else "Not enough")
 
-                checkout = st.form_submit_button(
-                    f"Charge {money(cart_total)}",
-                    type="primary",
-                    use_container_width=True,
+                charge = st.button(
+                    f"Charge {money(cart_total)}", key="charge_btn", type="primary",
+                    use_container_width=True, disabled=cash_received < cart_total,
                 )
+                st.button("Clear order", key="clear_order", use_container_width=True, on_click=clear_cart)
 
-            if checkout:
-                if not cart:
-                    st.warning("The order is empty.")
-                elif cash_received < cart_total:
-                    st.error("Cash received is not enough to cover the order.")
-                else:
+                if charge:
                     try:
-                        # Recheck stock immediately before checkout
-                        current_sold = get_sold_quantities(list(cart.keys()), fresh=True)
-                        current_leftovers = get_leftover_map(list(cart.keys()), fresh=True)
-
-                        current_preparations = query_rows(
-                            "preparations",
-                            "preparation_id, quantity_prepared",
-                            fresh=True,
-                        )
-
-                        preparation_lookup = {
+                        ids = list(cart.keys())
+                        sold_now = get_sold_quantities(ids, fresh=True)
+                        closed_now = get_leftover_map(ids, fresh=True)
+                        prepared_now = {
                             int(p["preparation_id"]): int(p["quantity_prepared"])
-                            for p in current_preparations
+                            for p in query_rows("preparations", "preparation_id, quantity_prepared",
+                                                fresh=True, in_=("preparation_id", ids))
                         }
-
-                        for prep_id, item in cart.items():
-                            if prep_id in current_leftovers:
-                                raise ValueError(
-                                    f'{item["name"]} has already been closed for the day.'
-                                )
-
-                            if prep_id not in preparation_lookup:
-                                raise ValueError(
-                                    f'Preparation record for {item["name"]} was not found.'
-                                )
-
-                            remaining = (
-                                preparation_lookup[prep_id]
-                                - current_sold.get(prep_id, 0)
-                            )
-
+                        for pid, item in cart.items():
+                            if pid in closed_now:
+                                raise ValueError(f'{item["name"]} was already closed for the day.')
+                            if pid not in prepared_now:
+                                raise ValueError(f'The preparation record for {item["name"]} was not found.')
+                            remaining = prepared_now[pid] - sold_now.get(pid, 0)
                             if int(item["quantity"]) > remaining:
                                 raise ValueError(
-                                    f'Not enough remaining stock for {item["name"]}. '
-                                    f'Only {remaining} piece(s) remain.'
-                                )
+                                    f'Not enough {item["name"]}. Only {remaining} left. Lower the quantity.')
 
-                        # Prepare receipt details before clearing the cart
                         receipt_items = [
                             {
-                                "name": item["name"],
-                                "quantity": int(item["quantity"]),
-                                "unit_price": float(item["unit_price"]),
-                                "subtotal": (
-                                    int(item["quantity"])
-                                    * float(item["unit_price"])
-                                ),
+                                "name": i["name"], "quantity": int(i["quantity"]),
+                                "unit_price": float(i["unit_price"]),
+                                "subtotal": int(i["quantity"]) * float(i["unit_price"]),
                             }
-                            for item in cart.values()
+                            for i in cart.values()
                         ]
-
                         change = float(cash_received) - cart_total
 
-                        # Create sale header and identify the cashier
-                        sale_response = db.table("sales").insert({
+                        sale_rows = db.table("sales").insert({
                             "recorded_by": user["user_id"],
                             "payment_method": "Cash",
-                            "notes": (
-                                f"Cash received: {money(cash_received)}; "
-                                f"Change: {money(change)}"
-                            ),
-                        }).execute()
-
-                        sale_rows = sale_response.data or []
-
+                            "notes": f"Cash received: {money(cash_received)}; Change: {money(change)}",
+                        }).execute().data or []
                         if not sale_rows:
-                            raise RuntimeError(
-                                "The sale record was not returned by Supabase."
-                            )
-
+                            raise RuntimeError("The sale was not saved. Try again.")
                         sale_id = int(sale_rows[0]["sale_id"])
 
-                        # Save individual products under the sale
-                        sale_items_payload = [
-                            {
-                                "sale_id": sale_id,
-                                "preparation_id": int(prep_id),
-                                "quantity_sold": int(item["quantity"]),
-                                "unit_price": float(item["unit_price"]),
-                            }
-                            for prep_id, item in cart.items()
-                        ]
+                        try:
+                            db.table("sale_items").insert([
+                                {
+                                    "sale_id": sale_id, "preparation_id": int(pid),
+                                    "quantity_sold": int(i["quantity"]),
+                                    "unit_price": float(i["unit_price"]),
+                                }
+                                for pid, i in cart.items()
+                            ]).execute()
+                        except Exception:
+                            # Don't leave an empty receipt behind.
+                            try:
+                                db.table("sales").delete().eq("sale_id", sale_id).execute()
+                            except Exception:
+                                pass
+                            raise
 
-                        db.table("sale_items").insert(
-                            sale_items_payload
-                        ).execute()
-
-                        # Save receipt for display
                         st.session_state["last_receipt"] = {
                             "sale_id": sale_id,
                             "cashier": display_name,
-                            "date": datetime.now().strftime(
-                                "%B %d, %Y | %I:%M %p"
-                            ),
+                            "date": f"{datetime.now():%B} {datetime.now().day}, {datetime.now().year} · {fmt_time(datetime.now())}",
                             "items": receipt_items,
                             "total": cart_total,
                             "cash": float(cash_received),
                             "change": change,
                         }
-
-                        for prep_id in cart:
-                            st.session_state.pop(f"cart_qty_{prep_id}", None)
-
+                        st.session_state["just_sold"] = True
                         st.session_state["cart"] = {}
-
-                        st.success(
-                            f"Sale #{sale_id} recorded successfully!"
-                        )
                         st.rerun()
-
                     except Exception as exc:
-                        st.error(f"Could not complete the sale: {exc}")
+                        fail(f"Sale not saved: {friendly_error(exc)}")
 
-        # ------------------------- LATEST RECEIPT -------------------------
+            if receipt:
+                with st.expander(f"Last receipt (#{receipt['sale_id']})"):
+                    components.html(receipt_html(receipt), height=430, scrolling=True)
 
-        receipt = st.session_state.get("last_receipt")
-
-        if receipt:
-            st.divider()
-            st.subheader("Latest Receipt")
-
-            with st.container(border=True):
-                st.markdown(
-                    """
-                    <div style="text-align:center">
-                        <h2 style="margin-bottom:0">__LOGO__ SizzleLog</h2>
-                        <p class="receipt-sub">
-                            Sales receipt
-                        </p>
-                    </div>
-                    """.replace("__LOGO__", logo_img("receipt-logo", 48)),
-                    unsafe_allow_html=True,
-                )
-
-                st.write(f'**Receipt #:** {receipt["sale_id"]}')
-                st.write(f'**Date:** {receipt["date"]}')
-                st.write(f'**Cashier:** {receipt["cashier"]}')
-                st.write('**Payment:** Cash')
-
-                st.divider()
-
-                st.dataframe(
-                    [
-                        {
-                            "Item": item["name"],
-                            "Qty": item["quantity"],
-                            "Price": money(item["unit_price"]),
-                            "Subtotal": money(item["subtotal"]),
-                        }
-                        for item in receipt["items"]
-                    ],
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-                st.divider()
-
-                st.write(f'**Total:** {money(receipt["total"])}')
-                st.write(f'**Cash received:** {money(receipt["cash"])}')
-                st.markdown(
-                    f'### Change: {money(receipt["change"])}'
-                )
-
-                st.markdown(
-                    '<p class="receipt-sub">'
-                    'Thank you for your purchase!'
-                    '</p>',
-                    unsafe_allow_html=True,
-                )
-
-            if st.button("New order", type="primary", use_container_width=True):
-                st.session_state.pop("last_receipt", None)
-                st.rerun()
-
-
-# ------------------------- DAILY STOCK PREPARATION -------------------------
+# ------------------------- PREPARE STOCK -------------------------
 
 elif selected_page == "Preparation":
-    page_header(
-        "Daily routine, step 1 of 3",
-        "Prepare Stock",
-        "Set the quantity prepared for every product. Changes save instantly and sync everywhere.",
-    )
-
+    page_header("Prepare Stock", "Step 1 of 3. Set how many pieces of each product are ready for the evening. Changes save as you go.")
     if not require_owner(user):
         st.stop()
 
     try:
-        target_date = st.date_input(
-            "Business Date",
-            value=date.today(),
-            key="preparation_date",
-        )
-
-        categories = get_categories()
+        target_date = st.date_input("Business date", value=business_today(), key="preparation_date")
         products = get_products()
-
-        existing_preparations = query_rows(
-            "preparations",
-            "preparation_id, category_id, product_id, prepared_date, "
-            "quantity_prepared, notes",
-            prepared_date=target_date.isoformat(),
-        )
-
+        categories = get_categories()
+        stock = get_stock(target_date)
+        history = get_history(target_date)
     except Exception as exc:
-        st.error(f"Could not load daily stock information: {exc}")
+        fail(f"Could not load stock information: {friendly_error(exc)}")
         st.stop()
 
-    category_names = {
-        int(c["category_id"]): c["category_name"]
-        for c in categories
-    }
-
-    product_map = {
-        (int(p["category_id"]), int(p["product_id"])): p
-        for p in products
-    }
-
-    existing_map = {
-        (int(p["category_id"]), int(p["product_id"])): p
-        for p in existing_preparations
-    }
+    category_names = {c["category_id"]: c["category_name"] for c in categories}
+    stock_by_key = {r["key"]: r for r in stock}
 
     if not products:
-        st.warning("No products found. Add products first.")
-        st.button(
-            f"Go to {PAGE_TITLES['Products']}",
-            key="prep_to_products",
-            on_click=go_to_page,
-            args=("Products",),
-        )
+        warn("No products yet. Add products first.")
+        st.button("Go to Products", key="prep_to_products", on_click=go_to_page, args=("Products",))
+        st.stop()
 
-    else:
-        prep_ids_today = [int(p["preparation_id"]) for p in existing_preparations]
-        sold_map = get_sold_quantities(prep_ids_today)
-        closed_map = get_leftover_map(prep_ids_today)
+    t1, t2, t3 = st.columns(3)
+    t1.metric("Products prepared", f"{len(stock)} of {len(products)}")
+    t2.metric("Pieces prepared", f"{sum(r['prepared'] for r in stock):,}")
+    t3.metric("Pieces sold so far", f"{sum(r['sold'] for r in stock):,}")
 
-        # ---- live totals (they change as soon as a quantity is saved) ----
-        total_prepared = sum(int(p["quantity_prepared"]) for p in existing_preparations)
-        total_sold_today = sum(sold_map.values())
+    # ---- shortcuts ----
+    st.subheader("Fill in quickly")
+    day_type = st.radio("What kind of day is it?", list(DAY_TYPES.keys()), horizontal=True, key="prep_day_type")
+    factor = DAY_TYPES[day_type]
 
-        t1, t2, t3 = st.columns(3)
-        t1.metric("Products Prepared", f"{len(existing_preparations)} of {len(products)}")
-        t2.metric("Total Pieces Prepared", f"{total_prepared:,}")
-        t3.metric("Pieces Sold So Far", f"{total_sold_today:,}")
+    missing = [p for p in products
+               if (int(p["category_id"]), int(p["product_id"])) not in stock_by_key]
+    copy_rows, suggest_rows = [], []
+    for p in missing:
+        key = (int(p["category_id"]), int(p["product_id"]))
+        entries = history.get(key, [])
+        if entries and entries[0]["prepared"] > 0:
+            copy_rows.append({"category_id": key[0], "product_id": key[1], "qty": entries[0]["prepared"]})
+        suggestion = suggest_quantity(entries, factor)
+        if suggestion:
+            suggest_rows.append({"category_id": key[0], "product_id": key[1], "qty": suggestion})
 
-        st.subheader("Prepared Quantity per Product")
-        st.caption(
-            "Type the quantity beside each product and press Enter. It saves right away and "
-            "updates Sales, Close Stock and Overview. Set 0 to remove a product from today "
-            "(only possible before anything is sold)."
-        )
-
-        date_iso = target_date.isoformat()
-        ordered_products = sorted(
-            products,
-            key=lambda p: (
-                category_names.get(int(p["category_id"]), "~").lower(),
-                str(p["item_description"]).lower(),
-            ),
-        )
-
-        def prep_columns(spec):
-            try:
-                return st.columns(spec, vertical_alignment="center")
-            except TypeError:
-                return st.columns(spec)
-
-        head = prep_columns([4, 1.2, 1.6, 2])
-        for col, label in zip(head, ["Product", "Sold", "Status", "Quantity prepared"]):
-            col.markdown(f'<div class="prep-head">{label}</div>', unsafe_allow_html=True)
-
-        current_category = None
-        for product in ordered_products:
-            category_id = int(product["category_id"])
-            product_id = int(product["product_id"])
-            category_label = category_names.get(category_id, "Unknown")
-
-            if category_label != current_category:
-                current_category = category_label
-                st.markdown(
-                    f'<div class="prep-cat">{html.escape(category_label)}</div>',
-                    unsafe_allow_html=True,
-                )
-
-            record = existing_map.get((category_id, product_id))
-            prep_id = int(record["preparation_id"]) if record else None
-            saved_qty = int(record["quantity_prepared"]) if record else 0
-            sold_qty = sold_map.get(prep_id, 0) if prep_id else 0
-            is_closed = prep_id in closed_map if prep_id else False
-            product_name = str(product["item_description"])
-
-            if is_closed:
-                status_html = '<span class="prep-tag closed">Closed</span>'
-            elif record:
-                status_html = '<span class="prep-tag ready">Prepared</span>'
-            else:
-                status_html = '<span class="prep-tag none">Not prepared</span>'
-
-            c_name, c_sold, c_status, c_input = prep_columns([4, 1.2, 1.6, 2])
-            c_name.markdown(
-                f'<div class="prep-name">{html.escape(product_name)}</div>'
-                f'<div class="prep-meta">{money(product["selling_price"])} each</div>',
-                unsafe_allow_html=True,
-            )
-            c_sold.markdown(f"**{sold_qty}**")
-            c_status.markdown(status_html, unsafe_allow_html=True)
-
-            # The key includes the saved value, so the box always shows what the
-            # database holds (even if it was changed from another screen).
-            widget_key = f"prepqty_{date_iso}_{category_id}_{product_id}_{saved_qty}"
-            c_input.number_input(
-                f"Quantity prepared: {product_name}",
-                min_value=min(sold_qty, saved_qty),
-                value=saved_qty,
-                step=1,
-                format="%d",
-                key=widget_key,
-                disabled=is_closed,
-                label_visibility="collapsed",
-                on_change=save_prepared_quantity,
-                args=(
-                    widget_key, date_iso, category_id, product_id,
-                    prep_id, sold_qty, saved_qty, product_name,
-                ),
-            )
-
-        if closed_map:
-            st.caption(
-                f"Closed products are locked. Open {PAGE_TITLES['Leftovers']} and press "
-                "Undo closing to change them."
-            )
-
-    st.divider()
-    st.button(
-        f"Next: {PAGE_TITLES['Sales']}  →",
-        key="prep_next",
-        type="primary",
-        on_click=go_to_page,
-        args=("Sales",),
+    s1, s2 = st.columns(2)
+    s1.button(
+        f"Copy the last quantities ({len(copy_rows)})", key="prep_copy", use_container_width=True,
+        disabled=not copy_rows, on_click=bulk_prepare,
+        args=(target_date, copy_rows, f"Copied the last quantities for {len(copy_rows)} products."),
+    )
+    s2.button(
+        f"Use suggested quantities ({len(suggest_rows)})", key="prep_suggest", use_container_width=True,
+        type="primary", disabled=not suggest_rows, on_click=bulk_prepare,
+        args=(target_date, suggest_rows, f"Saved suggested quantities for {len(suggest_rows)} products."),
+    )
+    st.caption(
+        "Both only fill products that have no quantity yet. Suggested = average pieces sold over the last 7 days "
+        "each product was prepared, plus 10%, adjusted for the kind of day. You can change any number below."
     )
 
+    st.subheader("Quantity per product")
+    date_iso = target_date.isoformat()
+    ordered_products = sorted(
+        products,
+        key=lambda p: (category_names.get(int(p["category_id"]), "~").lower(),
+                       str(p["item_description"]).lower()),
+    )
+    spec = [3, 2.4, 1.2, 1, 1.4, 1.8]
+    head = columns_centered(spec)
+    for col, label in zip(head, ["Product", "Last time", "Suggested", "Sold", "Status", "Quantity prepared"]):
+        col.markdown(f'<div class="prep-head">{label}</div>', unsafe_allow_html=True)
 
-# ------------------------- STOCK CLOSING -------------------------
+    current_category = None
+    for product in ordered_products:
+        category_id, product_id = int(product["category_id"]), int(product["product_id"])
+        key = (category_id, product_id)
+        category_label = category_names.get(category_id, "Unknown")
+        if category_label != current_category:
+            current_category = category_label
+            st.markdown(f'<div class="prep-cat">{html.escape(category_label)}</div>', unsafe_allow_html=True)
+
+        record = stock_by_key.get(key)
+        prep_id = record["preparation_id"] if record else None
+        saved_qty = record["prepared"] if record else 0
+        sold_qty = record["sold"] if record else 0
+        is_closed = bool(record and record["closed"])
+        name = str(product["item_description"])
+        entries = history.get(key, [])
+        last_text = (
+            f'{entries[0]["prepared"]} prepared, {entries[0]["sold"]} sold'
+            if entries else "No history"
+        )
+        suggestion = suggest_quantity(entries, factor)
+
+        status = ("Closed" if is_closed else "Prepared") if record else "Not prepared"
+        status_class = "closed" if is_closed else ("ready" if record else "none")
+
+        c_name, c_last, c_sug, c_sold, c_status, c_input = columns_centered(spec)
+        c_name.markdown(
+            f'<div class="prep-name">{html.escape(name)}</div>'
+            f'<div class="prep-meta">{money(product["selling_price"])} each</div>',
+            unsafe_allow_html=True)
+        c_last.markdown(f'<div class="prep-meta">{last_text}</div>', unsafe_allow_html=True)
+        c_sug.markdown(f"**{suggestion}**" if suggestion else "–")
+        c_sold.markdown(f"**{sold_qty}**")
+        c_status.markdown(f'<span class="prep-tag {status_class}">{status}</span>', unsafe_allow_html=True)
+
+        widget_key = f"prepqty_{date_iso}_{category_id}_{product_id}_{saved_qty}"
+        c_input.number_input(
+            f"Quantity prepared: {name}", min_value=min(sold_qty, saved_qty), value=saved_qty,
+            step=1, format="%d", key=widget_key, disabled=is_closed, label_visibility="collapsed",
+            on_change=save_prepared_quantity,
+            args=(widget_key, date_iso, category_id, product_id, prep_id, sold_qty, saved_qty, name),
+        )
+
+    st.caption("Set a quantity to 0 to remove a product from the day (only before anything is sold). "
+               "Closed products are locked. Reopen them on Close Stock to change them.")
+    st.divider()
+    st.button("Next: Sales", key="prep_next", type="primary", on_click=go_to_page, args=("Sales",))
+
+# ------------------------- CLOSE STOCK -------------------------
 
 elif selected_page == "Leftovers":
-    page_header(
-        "Daily routine, step 3 of 3",
-        "Close Stock",
-        "Remaining stock = Prepared − Sold, calculated for every product from your records.",
-    )
-
+    page_header("Close Stock", "Step 3 of 3. Count what is left, close the day and see if the stand earned or lost.")
     if not require_owner(user):
         st.stop()
 
+    import pandas as pd
+
     try:
-        target_date = st.date_input(
-            "Business Date",
-            value=date.today(),
-            key="closing_date",
-        )
-
-        prep_rows = query_rows(
-            "preparations",
-            "preparation_id, category_id, product_id, prepared_date, quantity_prepared",
-            prepared_date=target_date.isoformat(),
-        )
-
-        product_map = get_product_map()
-        categories = get_categories()
-
-        category_names = {
-            int(c["category_id"]): c["category_name"]
-            for c in categories
-        }
-
-        prep_ids = [
-            int(p["preparation_id"])
-            for p in prep_rows
-        ]
-
-        sold_map = get_sold_quantities(prep_ids)
-        leftover_map = get_leftover_map(prep_ids)
-
+        target_date = st.date_input("Business date", value=business_today(), key="closing_date")
+        stock = get_stock(target_date)
+        lines = get_sale_lines(target_date, target_date) if stock else []
+        fin = get_financials(target_date, target_date)
     except Exception as exc:
-        st.error(f"Could not load stock closing information: {exc}")
+        fail(f"Could not load closing information: {friendly_error(exc)}")
         st.stop()
 
-    if not prep_rows:
-        st.info(
-            "No preparation records found for this business date. "
-            "Record prepared stock first."
-        )
-        st.button(
-            f"Go to {PAGE_TITLES['Preparation']}",
-            key="closing_to_prep",
-            type="primary",
-            on_click=go_to_page,
-            args=("Preparation",),
-        )
+    if not stock:
+        note("Nothing was prepared on this date. Prepare the stock first.")
+        st.button("Go to Prepare Stock", key="closing_to_prep", type="primary",
+                  on_click=go_to_page, args=("Preparation",))
+        st.stop()
 
+    last_sale = {}
+    for l in lines:
+        if l["time"] and (l["preparation_id"] not in last_sale or l["time"] > last_sale[l["preparation_id"]]):
+            last_sale[l["preparation_id"]] = l["time"]
+
+    def left_now(r):
+        return r["counted"] if r["closed"] else max(r["remaining"], 0)
+
+    left_total = sum(left_now(r) for r in stock)
+    left_value = sum(left_now(r) * r["price"] for r in stock)
+    prepared_total = sum(r["prepared"] for r in stock)
+    sold_total = sum(r["sold"] for r in stock)
+    pending = [r for r in stock if not r["closed"]]
+
+    # ---- daily closing summary ----
+    st.subheader("Closing summary")
+    net = fin["net"]
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Sales", money(fin["sales_total"]))
+    k2.metric("Expenses logged", money(fin["expenses_total"]))
+    k3.metric("Earned" if net >= 0 else "Lost", money(abs(net)))
+    k4, k5, k6, k7 = st.columns(4)
+    k4.metric("Prepared", f"{prepared_total:,}")
+    k5.metric("Sold", f"{sold_total:,}")
+    k6.metric("Left", f"{left_total:,}")
+    k7.metric("Value of pieces left", money(left_value))
+    if fin["expense_count"] == 0:
+        note("No expenses are logged for this date, so the earnings above are only sales.")
+    best = max(stock, key=lambda r: r["sold"])
+    if best["sold"] > 0:
+        sold_out = [r for r in stock if r["remaining"] <= 0]
+        extra = ""
+        if sold_out:
+            parts = [
+                f'{r["name"]}' + (f' at {fmt_time(last_sale[r["preparation_id"]])}' if r["preparation_id"] in last_sale else "")
+                for r in sold_out
+            ]
+            extra = " Sold out: " + ", ".join(parts) + ". Prepare more of these next time."
+        st.caption(f'Best seller: {best["name"]} ({best["sold"]} sold).{extra}')
+
+    st.dataframe(
+        [
+            {
+                "Category": r["category"],
+                "Product": r["name"],
+                "Prepared": r["prepared"],
+                "Sold": r["sold"],
+                "Left (prepared − sold)": r["remaining"],
+                "Counted at closing": r["counted"],
+                "Difference": (r["counted"] - r["remaining"]) if r["closed"] else None,
+                "Status": "Closed" if r["closed"] else r["level"],
+                "Sold out at": fmt_time(last_sale[r["preparation_id"]])
+                if r["remaining"] <= 0 and r["preparation_id"] in last_sale else "",
+            }
+            for r in stock
+        ],
+        use_container_width=True, hide_index=True,
+    )
+    st.caption("Difference = counted − (prepared − sold). A negative number means pieces are missing.")
+
+    # ---- closing ----
+    st.subheader("Close the stock")
+    if not pending:
+        ok("Stock is closed for every product on this date.")
     else:
-        # ------------------------- REMAINING STOCK (PREPARED - SOLD) -------------------------
+        note(f"{len(pending)} product(s) are still open. Closing stops the Sales Counter from selling them.")
 
-        ordered_preps = sorted(
-            prep_rows,
-            key=lambda p: (
-                category_names.get(int(p["category_id"]), "~").lower(),
-                str(
-                    product_map.get(
-                        (int(p["category_id"]), int(p["product_id"])), {}
-                    ).get("item_description", "")
-                ).lower(),
-            ),
-        )
+        def close_all_expected():
+            try:
+                get_db().table("leftovers").insert([
+                    {
+                        "preparation_id": r["preparation_id"],
+                        "quantity_remaining": max(r["remaining"], 0),
+                        "recorded_by": user["user_id"],
+                        "notes": "Closed using Prepared - Sold",
+                    }
+                    for r in pending
+                ]).execute()
+                flash(f"Closed {len(pending)} product(s).")
+            except Exception as exc:
+                flash_error(f"Could not close the stock: {friendly_error(exc)}")
 
-        stock_rows = []
-        pending_close = []
+        st.button("Close all products as prepared − sold", key="close_all_stock", type="primary",
+                  on_click=close_all_expected)
 
-        for prep in ordered_preps:
-            prep_id = int(prep["preparation_id"])
-            key = (int(prep["category_id"]), int(prep["product_id"]))
-            name = product_map.get(key, {}).get(
-                "item_description", f'Product {prep["product_id"]}'
-            )
-            prepared_qty = int(prep["quantity_prepared"])
-            sold_qty = sold_map.get(prep_id, 0)
-            remaining_qty = prepared_qty - sold_qty      # Remaining = Prepared - Sold
-            recorded = leftover_map.get(prep_id)
-
-            if remaining_qty <= 0:
-                level = "Sold out"
-            elif remaining_qty <= max(1, round(prepared_qty * 0.2)):
-                level = "Low"
-            else:
-                level = "In stock"
-
-            stock_rows.append({
-                "Category": category_names.get(key[0], "Unknown"),
-                "Product": name,
-                "Prepared": prepared_qty,
-                "Sold": sold_qty,
-                "Remaining": remaining_qty,
-                "Stock Level": level,
-                "Closed": "Yes" if recorded else "No",
-                "Closing Count": int(recorded["quantity_remaining"]) if recorded else None,
-                "Difference": (
-                    int(recorded["quantity_remaining"]) - remaining_qty if recorded else None
-                ),
-            })
-
-            if not recorded:
-                pending_close.append((prep_id, max(remaining_qty, 0)))
-
-        total_prepared = sum(r["Prepared"] for r in stock_rows)
-        total_sold = sum(r["Sold"] for r in stock_rows)
-        total_remaining = sum(r["Remaining"] for r in stock_rows)
-        closed_count = len(stock_rows) - len(pending_close)
-
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Prepared", f"{total_prepared:,}")
-        k2.metric("Sold", f"{total_sold:,}")
-        k3.metric("Remaining Stock", f"{total_remaining:,}")
-        k4.metric("Products Closed", f"{closed_count} of {len(stock_rows)}")
-
-        st.subheader("Closing Stock per Product")
-        st.caption(
-            "Remaining = Prepared − Sold. Sold comes from every cashier sale, so this table "
-            "changes the moment a sale is recorded or a prepared quantity is edited."
-        )
-
-        st.dataframe(
-            stock_rows,
-            use_container_width=True,
-            hide_index=True,
+        st.markdown("**Or count first.** Change the *Counted left* number where the pieces you counted are different.")
+        editor_frame = pd.DataFrame([
+            {
+                "Product": r["name"], "Prepared": r["prepared"], "Sold": r["sold"],
+                "Expected left": max(r["remaining"], 0), "Counted left": max(r["remaining"], 0), "Note": "",
+            }
+            for r in pending
+        ])
+        edited = st.data_editor(
+            editor_frame, hide_index=True, use_container_width=True,
+            key=f"close_editor_{target_date.isoformat()}",
+            disabled=["Product", "Prepared", "Sold", "Expected left"],
             column_config={
-                "Prepared": st.column_config.NumberColumn(format="%d"),
-                "Sold": st.column_config.NumberColumn(format="%d"),
-                "Remaining": st.column_config.NumberColumn(format="%d"),
-                "Closing Count": st.column_config.NumberColumn(format="%d"),
-                "Difference": st.column_config.NumberColumn(format="%d"),
+                "Counted left": st.column_config.NumberColumn("Counted left", min_value=0, step=1, required=True),
+                "Note": st.column_config.TextColumn("Note (optional)"),
             },
         )
-        st.caption(
-            "Closing Count and Difference appear once a product is closed. "
-            "Difference = Closing Count − Remaining."
-        )
-
-        if pending_close:
-            st.info(
-                f"{len(pending_close)} product(s) are not closed yet. Closing saves each "
-                "remaining quantity above and stops the Sales Counter from selling them."
-            )
-            if st.button(
-                "Close stock for the day",
-                key="close_all_stock",
-                type="primary",
-                help="Saves Prepared − Sold as the closing stock for every open product.",
-            ):
+        if st.button("Save counted closing", key="close_counted"):
+            problems, payload = [], []
+            for r, row in zip(pending, edited.to_dict("records")):
+                counted = row.get("Counted left")
+                if counted is None or counted != counted:
+                    problems.append(f'{r["name"]}: enter the counted number.')
+                    continue
+                counted = int(counted)
+                if counted < 0 or counted > r["prepared"]:
+                    problems.append(f'{r["name"]}: the count must be between 0 and {r["prepared"]}.')
+                    continue
+                text = str(row.get("Note") or "").strip()
+                payload.append({
+                    "preparation_id": r["preparation_id"],
+                    "quantity_remaining": counted,
+                    "recorded_by": user["user_id"],
+                    "notes": text or ("Closed using Prepared - Sold" if counted == max(r["remaining"], 0)
+                                      else "Counted at closing"),
+                })
+            if problems:
+                fail(" ".join(problems))
+            else:
                 try:
-                    db.table("leftovers").insert([
-                        {
-                            "preparation_id": prep_id,
-                            "quantity_remaining": qty,
-                            "recorded_by": user["user_id"],
-                            "notes": "Closed using Prepared - Sold",
-                        }
-                        for prep_id, qty in pending_close
-                    ]).execute()
-                    flash(f"Stock closed for {len(pending_close)} product(s).")
+                    db.table("leftovers").insert(payload).execute()
+                    flash(f"Saved the closing count for {len(payload)} product(s).")
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Could not close stock: {exc}")
-        else:
-            st.success("Stock is closed for every product on this date.")
+                    fail(f"Could not save the closing: {friendly_error(exc)}")
 
-        st.divider()
-
-        with st.expander("Count and close one product at a time (optional)", expanded=False):
-            st.caption(
-                "Use this when the pieces you physically count are different from Prepared − Sold. "
-                "Enter the actual quantity left for a product."
-            )
-            closing_rows = []
-
-            for prep in prep_rows:
-                prep_id = int(prep["preparation_id"])
-
-                key = (
-                    int(prep["category_id"]),
-                    int(prep["product_id"]),
-                )
-
-                product = product_map.get(key, {})
-
-                category = category_names.get(key[0], "Unknown")
-
-                name = product.get(
-                    "item_description",
-                    f'Product {prep["product_id"]}',
-                )
-
-                prepared_qty = int(prep["quantity_prepared"])
-                sold_qty = sold_map.get(prep_id, 0)
-
-                expected_remaining = max(
-                    prepared_qty - sold_qty,
-                    0,
-                )
-
-                existing = leftover_map.get(prep_id)
-
-                if existing:
-                    actual_remaining = int(
-                        existing["quantity_remaining"]
-                    )
-
-                    difference = (
-                        actual_remaining - expected_remaining
-                    )
-
-                    if difference == 0:
-                        status = "Balanced"
-                    elif difference < 0:
-                        status = "Short"
-                    else:
-                        status = "Extra"
-
-                    closing_rows.append({
-                        "Category": category,
-                        "Product": name,
-                        "Prepared": prepared_qty,
-                        "Sold": sold_qty,
-                        "Expected Remaining": expected_remaining,
-                        "Actual Remaining": actual_remaining,
-                        "Difference": difference,
-                        "Status": status,
-                    })
-
-                    with st.container(border=True):
-                        st.markdown(f"**{name}**")
-
-                        st.caption(
-                            f"Prepared: {prepared_qty} | "
-                            f"Sold: {sold_qty} | "
-                            f"Expected remaining: {expected_remaining}"
-                        )
-
-                        if status == "Balanced":
-                            st.success(
-                                f"Balanced: {actual_remaining} pieces counted."
-                            )
-                        elif status == "Short":
-                            st.warning(
-                                f"Short by {abs(difference)} pieces. "
-                                f"Actual count: {actual_remaining}."
-                            )
-                        else:
-                            st.warning(
-                                f"{difference} more pieces than expected. "
-                                f"Actual count: {actual_remaining}."
-                            )
-
-                        if existing.get("notes"):
-                            st.caption(
-                                f"Closing notes: {existing['notes']}"
-                            )
-
-                        if role == "owner" and st.button(
-                            "↩ Undo closing",
-                            key=f"undo_closing_{prep_id}",
-                            help="Removes this closing count so you can enter it again.",
-                        ):
-                            ok, message = delete_row(
-                                "leftovers", {"leftover_id": existing["leftover_id"]}, "the closing record"
-                            )
-                            if ok:
-                                flash(f"{name}: closing undone. Enter the count again below.")
-                                st.rerun()
-                            else:
-                                st.error(message)
-
+    closed_rows = [r for r in stock if r["closed"]]
+    if closed_rows:
+        with st.expander("Reopen a closed product"):
+            st.caption("Removes the closing count so the product can sell again or be counted again.")
+            labels = {f'{r["name"]} (counted {r["counted"]})': r for r in closed_rows}
+            choice = st.selectbox("Product", list(labels.keys()), key="reopen_pick")
+            r1, r2 = st.columns(2)
+            if r1.button("Reopen this product", key="reopen_one"):
+                done, message = delete_row("leftovers", {"leftover_id": labels[choice]["leftover_id"]}, "the closing record")
+                if done:
+                    flash(f'{labels[choice]["name"]} was reopened.')
+                    st.rerun()
                 else:
-                    # Include unclosed products in the summary.
-                    closing_rows.append({
-                        "Category": category,
-                        "Product": name,
-                        "Prepared": prepared_qty,
-                        "Sold": sold_qty,
-                        "Expected Remaining": expected_remaining,
-                        "Actual Remaining": None,
-                        "Difference": None,
-                        "Status": "Not Closed",
-                    })
+                    fail(message)
+            if r2.button("Reopen all products", key="reopen_all"):
+                failure = None
+                for r in closed_rows:
+                    done, message = delete_row("leftovers", {"leftover_id": r["leftover_id"]}, "the closing record")
+                    if not done:
+                        failure = message
+                        break
+                if failure:
+                    fail(failure)
+                else:
+                    flash("All products were reopened.")
+                    st.rerun()
 
-                    with st.container(border=True):
-                        st.markdown(f"**{name}**")
-
-                        st.caption(
-                            f"Prepared: {prepared_qty} | "
-                            f"Sold: {sold_qty} | "
-                            f"Expected remaining: {expected_remaining}"
-                        )
-
-                        st.info(
-                            "Stock closing has not been recorded for this product."
-                        )
-
-                        with st.form(f"closing_form_{prep_id}"):
-
-                            actual_remaining = st.number_input(
-                                "Actual Remaining Stock (pieces)",
-                                min_value=0,
-                                max_value=prepared_qty,
-                                value=None,
-                                step=1,
-                                key=f"actual_remaining_{prep_id}",
-                            )
-
-                            notes = st.text_input(
-                                "Closing Notes (optional)",
-                                placeholder=(
-                                    "Example: Damaged, discarded, or missing items"
-                                ),
-                                key=f"closing_notes_{prep_id}",
-                            )
-
-                            save_closing = st.form_submit_button(
-                                "Save Stock Closing",
-                                type="primary",
-                                use_container_width=True,
-                            )
-
-                        if save_closing:
-                            if actual_remaining is None:
-                                st.warning(
-                                    "Please enter the actual counted quantity "
-                                    "before saving."
-                                )
-
-                            else:
-                                try:
-                                    db.table("leftovers").insert({
-                                        "preparation_id": prep_id,
-                                        "quantity_remaining": int(
-                                            actual_remaining
-                                        ),
-                                        "recorded_by": user["user_id"],
-                                        "notes": notes.strip() or None,
-                                    }).execute()
-
-                                    st.success(
-                                        f"{name}: stock closing recorded."
-                                    )
-                                    st.rerun()
-
-                                except Exception as exc:
-                                    st.error(
-                                        f"Could not save stock closing: {exc}"
-                                    )
-
-        st.divider()
-        st.button(
-            f"Next: {PAGE_TITLES['Expenses']}  →",
-            key="closing_next",
-            type="primary",
-            on_click=go_to_page,
-            args=("Expenses",),
-        )
-
-
+    st.divider()
+    st.button("Next: Expenses", key="closing_next", type="primary", on_click=go_to_page, args=("Expenses",))
 
 # ------------------------- EXPENSES -------------------------
 
 elif selected_page == "Expenses":
-    page_header(
-        "Daily routine",
-        "Expenses",
-        "Log what was bought and review every expense. Totals update automatically.",
-    )
+    page_header("Expenses", "Log what was bought and review every expense. Totals update automatically.")
+    if not require_owner(user):
+        st.stop()
 
     try:
         expense_categories = query_rows(
             "expense_categories",
             "expense_category_id, category_name, items_included, estimated_daily_cost",
         )
-
-        expenses = query_rows(
-            "expenses",
-            "expense_id, expense_category_id, expense_date, amount, "
-            "description, recorded_by, created_at",
-        )
-
+        expenses = get_expenses(None, None)
     except Exception as exc:
-        st.error(f"Could not load expense records: {exc}")
+        fail(f"Could not load expenses: {friendly_error(exc)}")
         st.stop()
 
-    category_names = {
-        int(c["expense_category_id"]): c["category_name"]
-        for c in expense_categories
-    }
+    category_names = {int(c["expense_category_id"]): c["category_name"] for c in expense_categories}
 
     def expense_day(e):
         return str(e.get("expense_date") or "")[:10]
 
-    # ------------------------- RUNNING TOTALS (recalculated on every refresh) -------------------------
-
-    today_date = date.today()
+    today_date = business_today()
     month_start = today_date.replace(day=1)
-
     total_today = sum(as_float(e["amount"]) for e in expenses if expense_day(e) == today_date.isoformat())
-    total_month = sum(
-        as_float(e["amount"]) for e in expenses if in_range(expense_day(e), month_start, today_date)
-    )
+    total_month = sum(as_float(e["amount"]) for e in expenses if expense_day(e) >= month_start.isoformat())
     total_all = sum(as_float(e["amount"]) for e in expenses)
+    guide_daily = sum(as_float(c.get("estimated_daily_cost")) for c in expense_categories)
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Today", money(total_today))
-    m2.metric("This Month", money(total_month))
-    m3.metric("All Time", money(total_all))
-    m4.metric("Entries Logged", f"{len(expenses):,}")
+    m2.metric("This month", money(total_month))
+    m3.metric("All time", money(total_all))
+    m4.metric("Entries", f"{len(expenses):,}")
+    if guide_daily:
+        st.caption(f"Typical daily spending from the category guide: {money(guide_daily)}.")
 
-    # ------------------------- LOG AN EXPENSE -------------------------
-
-    st.subheader("Log an Expense")
-
+    st.subheader("Log an expense")
     if not expense_categories:
-        st.warning(
-            "No expense categories were found. "
-            "Add them to expense_categories in Supabase first."
-        )
-
+        warn("No expense categories were found. Add them to expense_categories in Supabase first.")
     else:
-        expense_options = {
-            c["category_name"]: int(c["expense_category_id"])
-            for c in expense_categories
-        }
-
+        expense_options = {c["category_name"]: int(c["expense_category_id"]) for c in expense_categories}
         with st.form("add_expense_form", clear_on_submit=True):
-            item_name = st.text_input(
-                "What was bought?",
-                placeholder="Example: Pork belly, 5 kg",
-            )
-
+            item_name = st.text_input("What was bought?", placeholder="Example: Pork belly, 5 kg")
             f1, f2, f3 = st.columns([2, 1.2, 1.2])
             category_choice = f1.selectbox("Category", list(expense_options.keys()))
-            amount = f2.number_input(
-                "Cost (₱)",
-                min_value=0.0,
-                value=0.0,
-                step=1.0,
-                format="%.2f",
-            )
-            expense_date = f3.date_input("Date", value=date.today())
-
-            notes = st.text_input(
-                "Notes (optional)",
-                placeholder="Supplier, receipt number, or other details",
-            )
-
-            save_expense = st.form_submit_button(
-                "Add to Expense Log",
-                type="primary",
-                use_container_width=True,
-            )
+            amount = f2.number_input("Cost (₱)", min_value=0.0, value=0.0, step=1.0, format="%.2f")
+            expense_date = f3.date_input("Date", value=business_today())
+            notes = st.text_input("Notes (optional)", placeholder="Supplier, receipt number or other details")
+            save_expense = st.form_submit_button("Save expense", type="primary", use_container_width=True)
 
         if save_expense:
             if not item_name.strip():
-                st.warning("Enter what was bought.")
-
+                warn("Enter what was bought.")
             elif amount <= 0:
-                st.warning("Enter a cost greater than zero.")
-
+                warn("Enter a cost greater than ₱0.")
             else:
-                description_text = item_name.strip()
-                if notes.strip():
-                    description_text += f" - {notes.strip()}"
-
+                description_text = item_name.strip() + (f" - {notes.strip()}" if notes.strip() else "")
                 try:
                     db.table("expenses").insert({
                         "expense_category_id": expense_options[category_choice],
@@ -2879,70 +1938,49 @@ elif selected_page == "Expenses":
                         "description": description_text,
                         "recorded_by": user["user_id"],
                     }).execute()
-
-                    flash(f"Logged {money(amount)} for {item_name.strip()}.")
+                    flash(f"Saved {money(amount)} for {item_name.strip()}.")
                     st.rerun()
-
                 except Exception as exc:
-                    st.error(f"Could not save expense: {exc}")
+                    fail(f"Could not save the expense: {friendly_error(exc)}")
 
-        with st.expander("Category guide: what each category covers"):
+        with st.expander("What each category covers"):
             st.dataframe(
                 [
                     {
                         "Category": c["category_name"],
-                        "Items Included": c.get("items_included") or "",
-                        "Estimated Daily Cost": as_float(c.get("estimated_daily_cost")),
+                        "Items included": c.get("items_included") or "",
+                        "Typical daily cost": as_float(c.get("estimated_daily_cost")),
                     }
                     for c in expense_categories
                 ],
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Estimated Daily Cost": st.column_config.NumberColumn(format="₱%.2f"),
-                },
+                use_container_width=True, hide_index=True,
+                column_config={"Typical daily cost": st.column_config.NumberColumn(format="₱%.2f")},
             )
-            st.caption("Estimates are only a guide. Always log the actual amount spent.")
+            st.caption("Estimates are only a guide. Always log the amount actually spent.")
 
-    st.divider()
-
-    # ------------------------- EXPENSE LOG -------------------------
-
-    st.subheader("Expense Log")
-
+    st.subheader("Expense log")
     l1, l2 = st.columns(2)
     with l1:
-        log_view = st.selectbox(
-            "Show",
-            ["Today", "This Week", "This Month", "All Time", "Pick a date"],
-            key="expense_log_view",
-        )
+        log_view = st.selectbox("Show", ["Today", "This Week", "This Month", "All Time", "Pick a date"],
+                                key="expense_log_view")
         if log_view == "Pick a date":
-            picked_day = st.date_input("Date", value=date.today(), key="expense_log_date")
+            picked_day = st.date_input("Date", value=business_today(), key="expense_log_date")
             log_start = log_end = picked_day
         else:
             log_start, log_end = period_range(log_view)
     with l2:
         chosen_categories = st.multiselect(
-            "Category",
-            list(category_names.values()),
-            key="expense_log_categories",
+            "Category", list(category_names.values()), key="expense_log_categories",
             placeholder="All categories",
         )
 
     visible = [
         e for e in expenses
-        if in_range(expense_day(e), log_start, log_end)
-        and (
-            not chosen_categories
-            or category_names.get(int(e["expense_category_id"]), "Unknown") in chosen_categories
-        )
+        if (log_start is None or log_start.isoformat() <= expense_day(e) <= log_end.isoformat())
+        and (not chosen_categories
+             or category_names.get(int(e["expense_category_id"]), "Unknown") in chosen_categories)
     ]
-    visible.sort(
-        key=lambda e: (e.get("expense_date") or "", e.get("created_at") or ""),
-        reverse=True,
-    )
-
+    visible.sort(key=lambda e: (e.get("expense_date") or "", e.get("created_at") or ""), reverse=True)
     view_total = sum(as_float(e["amount"]) for e in visible)
 
     v1, v2 = st.columns(2)
@@ -2950,31 +1988,22 @@ elif selected_page == "Expenses":
     v2.metric("Entries", f"{len(visible):,}")
 
     if not visible:
-        st.info("No expenses match this view.")
-
+        note("No expenses match this view.")
     else:
-        def logged_at(e):
-            stamp = parse_timestamp(e.get("created_at"))
-            return stamp.strftime("%I:%M %p") if stamp else ""
-
         st.dataframe(
             [
                 {
                     "Date": expense_day(e),
-                    "Time Logged": logged_at(e),
+                    "Time": fmt_time(e.get("created_at")),
                     "Item": e.get("description") or "",
                     "Category": category_names.get(int(e["expense_category_id"]), "Unknown"),
                     "Amount": as_float(e["amount"]),
                 }
                 for e in visible
             ],
-            use_container_width=True,
-            hide_index=True,
-            column_config={
-                "Amount": st.column_config.NumberColumn(format="₱%.2f"),
-            },
+            use_container_width=True, hide_index=True,
+            column_config={"Amount": st.column_config.NumberColumn(format="₱%.2f")},
         )
-        st.caption(f"Total of the {len(visible):,} entries shown: {money(view_total)}.")
 
         by_category = {}
         for e in visible:
@@ -2982,309 +2011,536 @@ elif selected_page == "Expenses":
             row = by_category.setdefault(label, {"entries": 0, "total": 0.0})
             row["entries"] += 1
             row["total"] += as_float(e["amount"])
-
         st.markdown("**Spending by category**")
         st.dataframe(
             [
                 {
-                    "Category": label,
-                    "Entries": row["entries"],
-                    "Total": row["total"],
+                    "Category": label, "Entries": row["entries"], "Total": row["total"],
                     "Share": (row["total"] / view_total * 100) if view_total else 0.0,
                 }
                 for label, row in sorted(by_category.items(), key=lambda kv: -kv[1]["total"])
             ],
-            use_container_width=True,
-            hide_index=True,
+            use_container_width=True, hide_index=True,
             column_config={
                 "Total": st.column_config.NumberColumn(format="₱%.2f"),
                 "Share": st.column_config.NumberColumn(format="%.1f%%"),
             },
         )
 
-        if role == "owner":
-            expense_delete_options = {
-                f'{expense_day(e)} | {e.get("description") or "no description"} | '
+        picked = delete_panel(
+            "del_expense", "Delete an expense",
+            {
+                f'{expense_day(e)} · {e.get("description") or "no description"} · '
                 f'{money(e["amount"])} (#{e["expense_id"]})': e
                 for e in visible[:100]
-            }
-            picked = delete_panel(
-                "del_expense",
-                "Delete an expense",
-                expense_delete_options,
-                "Use this for an expense entered by mistake. Lists up to 100 entries from the view above.",
-            )
-            if picked:
-                ok, message = delete_row(
-                    "expenses", {"expense_id": picked["expense_id"]}, "the expense"
-                )
-                if ok:
-                    flash("Expense deleted.")
-                    st.rerun()
-                else:
-                    st.error(message)
-
-
-# ------------------------- USER MANAGEMENT -------------------------
-
-elif selected_page == "User Management":
-    page_header("Manage", "Users", "View SizzleLog profiles and link newly created Supabase Auth users.")
-    if require_owner(user):
-        try:
-            profiles = query_rows(
-                "app_user",
-                "user_id, username, role, full_name, is_active, created_at",
-            )
-        except Exception as exc:
-            st.error(f"Could not load user profiles: {exc}")
-            st.stop()
-
-        st.subheader("Registered Users")
-        if profiles:
-            st.dataframe(
-                [
-                    {
-                        "Username": p["username"],
-                        "Full Name": p.get("full_name") or "",
-                        "Role": (p["role"] or "").capitalize(),
-                        "Active": p["is_active"],
-                        "User ID": p["user_id"],
-                    }
-                    for p in profiles
-                ],
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("No application profiles were found.")
-
-        st.subheader("Link a Supabase Auth User")
-        st.caption("First create the user's login under Supabase Dashboard → Authentication → Users. Then paste that user's UUID here. This page does not create or store passwords.")
-        with st.form("add_profile_form"):
-            auth_uid = st.text_input("Supabase Auth User UUID")
-            new_username = st.text_input("Username")
-            new_full_name = st.text_input("Full Name")
-            new_role = st.selectbox("Role", ["cashier", "owner"])
-            create_profile = st.form_submit_button("Add User Profile", type="primary")
-        if create_profile:
-            if not auth_uid.strip() or not new_username.strip():
-                st.warning("User UUID and username are required.")
+            },
+            "Use this for an expense entered by mistake. Lists up to 100 entries from the view above.",
+        )
+        if picked:
+            done, message = delete_row("expenses", {"expense_id": picked["expense_id"]}, "the expense")
+            if done:
+                flash("Expense deleted.")
+                st.rerun()
             else:
-                try:
-                    db.table("app_user").insert({
-                        "user_id": auth_uid.strip(),
-                        "username": new_username.strip(),
-                        "full_name": new_full_name.strip() or None,
-                        "role": new_role,
-                        "is_active": True,
-                    }).execute()
-                    st.success("User profile linked successfully.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not add user profile: {exc}")
+                fail(message)
 
-        if profiles:
-            st.subheader("Change Account Status")
-            profile_options = {
-                f'{p["username"]} ({p["role"]})': p
-                for p in profiles
-                if str(p["user_id"]) != str(user["user_id"])
-            }
-            if profile_options:
-                selected_profile_label = st.selectbox("Choose account", list(profile_options.keys()))
-                selected_profile = profile_options[selected_profile_label]
-                new_active_state = st.toggle(
-                    "Account is active",
-                    value=bool(selected_profile["is_active"]),
-                    key=f'active_{selected_profile["user_id"]}',
-                )
-                if st.button("Save Account Status"):
-                    try:
-                        db.table("app_user").update({
-                            "is_active": new_active_state
-                        }).eq("user_id", selected_profile["user_id"]).execute()
-                        st.success("Account status updated.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Could not update account status: {exc}")
-            else:
-                st.caption("No other accounts are available to manage.")
+# ------------------------- REPORTS -------------------------
 
-            if profile_options:
-                picked = delete_panel(
-                    "del_profile",
-                    "Remove a user profile",
-                    profile_options,
-                    "This removes the SizzleLog profile only. Delete the person's login "
-                    "separately in Supabase → Authentication → Users. Profiles that have "
-                    "recorded sales, expenses or stock can't be removed: use "
-                    "'Change Account Status' to deactivate them instead.",
-                )
-                if picked:
-                    uid = picked["user_id"]
-                    try:
-                        activity = (
-                            query_rows("sales", "sale_id", recorded_by=uid)
-                            + query_rows("expenses", "expense_id", recorded_by=uid)
-                            + query_rows("preparations", "preparation_id", recorded_by=uid)
-                            + query_rows("leftovers", "leftover_id", recorded_by=uid)
-                        )
-                    except Exception as exc:
-                        st.error(f"Could not check this profile before removing: {exc}")
-                    else:
-                        if activity:
-                            st.error(
-                                "This user has recorded business activity, so the profile "
-                                "can't be removed. Deactivate the account instead."
-                            )
-                        else:
-                            ok, message = delete_row("app_user", {"user_id": uid}, "the profile")
-                            if ok:
-                                flash("User profile removed.")
-                                st.rerun()
-                            else:
-                                st.error(message)
-
-
-# ------------------------- CASHIER TRANSACTION HISTORY -------------------------
-
-elif selected_page == "My Transactions":
-    page_header(
-        "Cashier",
-        "My Transactions",
-        "Review the customer sales you have recorded.",
-    )
-
-    try:
-        my_sales = query_rows(
-            "sales",
-            "sale_id, sale_datetime, payment_method, notes",
-            recorded_by=user["user_id"],
-        )
-
-        all_sale_items = query_rows(
-            "sale_items",
-            "sale_id, preparation_id, quantity_sold, unit_price",
-        )
-
-        all_preparations = query_rows(
-            "preparations",
-            "preparation_id, category_id, product_id",
-        )
-
-        products_map = get_product_map()
-
-    except Exception as exc:
-        st.error(f"Could not load your transactions: {exc}")
+elif selected_page == "Reports":
+    page_header("Reports", "Sales, expenses, earnings and stock results for any period.")
+    if not require_owner(user):
         st.stop()
 
-    preparation_lookup = {
-        int(p["preparation_id"]): (
-            int(p["category_id"]),
-            int(p["product_id"]),
-        )
-        for p in all_preparations
-    }
+    import pandas as pd
 
-    if not my_sales:
-        st.info("You haven't recorded any sales yet.")
+    today = business_today()
+    choice = st.radio("Period", ["Today", "This Week", "This Month", "Last 7 days", "Custom range"],
+                      horizontal=True, key="report_period")
+    if choice == "Last 7 days":
+        start, end = today - timedelta(days=6), today
+    elif choice == "Custom range":
+        picked_range = st.date_input("Dates", value=(today - timedelta(days=6), today), key="report_range")
+        if isinstance(picked_range, (tuple, list)):
+            if len(picked_range) < 2:
+                note("Pick an end date to see the report.")
+                st.stop()
+            start, end = picked_range[0], picked_range[1]
+        else:
+            start = end = picked_range
     else:
-        my_sales = sorted(
-            my_sales,
-            key=lambda s: s.get("sale_datetime") or "",
-            reverse=True,
+        start, end = period_range(choice)
+
+    try:
+        lines = get_sale_lines(start, end)
+        expenses = get_expenses(start, end)
+        preps = query_rows(
+            "preparations", "preparation_id, category_id, product_id, prepared_date, quantity_prepared",
+            gte={"prepared_date": start.isoformat()}, lt={"prepared_date": (end + timedelta(days=1)).isoformat()},
         )
+        sold_by_prep = get_sold_quantities([p["preparation_id"] for p in preps])
+        product_map = get_product_map()
+    except Exception as exc:
+        fail(f"Could not load the report: {friendly_error(exc)}")
+        st.stop()
 
-        transaction_rows = []
+    st.caption(f"{short_date(start)}" + ("" if start == end else f" to {short_date(end)}"))
 
-        for sale in my_sales:
-            sale_id = int(sale["sale_id"])
+    sales_total = sum(l["subtotal"] for l in lines)
+    expenses_total = sum(as_float(e["amount"]) for e in expenses)
+    net = sales_total - expenses_total
+    receipts = len({l["sale_id"] for l in lines})
+    units = sum(l["quantity"] for l in lines)
 
-            items = [
-                item for item in all_sale_items
-                if int(item["sale_id"]) == sale_id
-            ]
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Total sales", money(sales_total))
+    k2.metric("Total expenses", money(expenses_total))
+    k3.metric("Net earnings (profit)" if net >= 0 else "Net earnings (loss)", money(net))
+    k4, k5, k6 = st.columns(3)
+    k4.metric("Transactions", f"{receipts:,}")
+    k5.metric("Pieces sold", f"{units:,}")
+    k6.metric("Average sale", money(sales_total / receipts) if receipts else money(0))
 
-            total = sum(
-                int(item["quantity_sold"]) * as_float(item["unit_price"])
-                for item in items
-            )
+    # ---- by day ----
+    daily = {}
+    for l in lines:
+        d = daily.setdefault(l["day"], {"sales": 0.0, "pieces": 0, "ids": set(), "exp": 0.0})
+        d["sales"] += l["subtotal"]
+        d["pieces"] += l["quantity"]
+        d["ids"].add(l["sale_id"])
+    for e in expenses:
+        day = date.fromisoformat(str(e["expense_date"])[:10])
+        daily.setdefault(day, {"sales": 0.0, "pieces": 0, "ids": set(), "exp": 0.0})["exp"] += as_float(e["amount"])
 
-            transaction_rows.append({
-                "Receipt #": sale_id,
-                "Date": str(sale["sale_datetime"])[:19].replace("T", " "),
-                "Items Sold": sum(
-                    int(item["quantity_sold"]) for item in items
-                ),
-                "Total": money(total),
-                "Payment": sale.get("payment_method") or "Cash",
-            })
-
-        st.metric("Transactions Recorded", len(my_sales))
-
-        st.subheader("Sales History")
-
+    st.subheader("By day")
+    daily_rows = [
+        {
+            "Date": str(day), "Transactions": len(d["ids"]), "Pieces sold": d["pieces"],
+            "Sales": round(d["sales"], 2), "Expenses": round(d["exp"], 2),
+            "Net earnings": round(d["sales"] - d["exp"], 2),
+        }
+        for day, d in sorted(daily.items())
+    ]
+    if not daily_rows:
+        note("No sales or expenses in this period.")
+    else:
         st.dataframe(
-            transaction_rows,
-            use_container_width=True,
-            hide_index=True,
+            daily_rows, use_container_width=True, hide_index=True,
+            column_config={
+                "Sales": st.column_config.NumberColumn(format="₱%.2f"),
+                "Expenses": st.column_config.NumberColumn(format="₱%.2f"),
+                "Net earnings": st.column_config.NumberColumn(format="₱%.2f"),
+            },
         )
+        if len(daily_rows) > 1:
+            frame = pd.DataFrame(
+                {"Sales": [r["Sales"] for r in daily_rows], "Expenses": [r["Expenses"] for r in daily_rows]},
+                index=[r["Date"] for r in daily_rows],
+            )
+            try:
+                st.bar_chart(frame, color=["#A8141C", "#E8A0A4"])
+            except TypeError:
+                st.bar_chart(frame)
 
-        st.subheader("Transaction Details")
+    # ---- prepared vs sold vs left ----
+    st.subheader("Prepared, sold and left")
+    per_product = {}
+    for p in preps:
+        key = (int(p["category_id"]), int(p["product_id"]))
+        product = product_map.get(key, {})
+        row = per_product.setdefault(key, {
+            "Product": product.get("item_description", f"Product {key[1]}"),
+            "price": as_float(product.get("selling_price")), "Prepared": 0, "Sold": 0,
+        })
+        row["Prepared"] += int(p["quantity_prepared"])
+        row["Sold"] += sold_by_prep.get(int(p["preparation_id"]), 0)
 
-        for sale in my_sales:
-            sale_id = int(sale["sale_id"])
+    stock_rows = []
+    for row in per_product.values():
+        left = row["Prepared"] - row["Sold"]
+        stock_rows.append({
+            "Product": row["Product"], "Prepared": row["Prepared"], "Sold": row["Sold"], "Left": left,
+            "Sold %": round(row["Sold"] / row["Prepared"] * 100, 1) if row["Prepared"] else 0.0,
+            "Value left": round(left * row["price"], 2),
+        })
+    stock_rows.sort(key=lambda r: -r["Sold"])
+    if not stock_rows:
+        note("No stock was prepared in this period.")
+    else:
+        w1, w2 = st.columns(2)
+        w1.metric("Pieces left unsold", f"{sum(r['Left'] for r in stock_rows):,}")
+        w2.metric("Value of pieces left", money(sum(r["Value left"] for r in stock_rows)))
+        st.dataframe(
+            stock_rows, use_container_width=True, hide_index=True,
+            column_config={
+                "Sold %": st.column_config.NumberColumn(format="%.1f%%"),
+                "Value left": st.column_config.NumberColumn(format="₱%.2f"),
+            },
+        )
+        st.caption("Left = prepared − sold. Value left is priced at the selling price. "
+                   "A product that is always sold out should be prepared in larger amounts.")
 
-            items = [
-                item for item in all_sale_items
-                if int(item["sale_id"]) == sale_id
-            ]
+    # ---- best sellers ----
+    st.subheader("Best sellers")
+    best = {}
+    for l in lines:
+        row = best.setdefault(l["product"], {"Product": l["product"], "Pieces sold": 0, "Sales": 0.0})
+        row["Pieces sold"] += l["quantity"]
+        row["Sales"] += l["subtotal"]
+    best_rows = sorted(best.values(), key=lambda r: -r["Pieces sold"])
+    if not best_rows:
+        note("No sales in this period.")
+    else:
+        st.dataframe(
+            best_rows, use_container_width=True, hide_index=True,
+            column_config={"Sales": st.column_config.NumberColumn(format="₱%.2f")},
+        )
+        frame = pd.DataFrame({"Pieces sold": [r["Pieces sold"] for r in best_rows[:10]]},
+                             index=[r["Product"] for r in best_rows[:10]])
+        try:
+            st.bar_chart(frame, color="#A8141C")
+        except TypeError:
+            st.bar_chart(frame)
 
-            detail_rows = []
-            total = 0
+    d1, d2 = st.columns(2)
+    if daily_rows:
+        d1.download_button("Download daily report (CSV)", to_csv(daily_rows), file_name=f"sizzlelog_daily_{start}_{end}.csv",
+                           mime="text/csv", use_container_width=True)
+    if stock_rows:
+        d2.download_button("Download stock report (CSV)", to_csv(stock_rows), file_name=f"sizzlelog_stock_{start}_{end}.csv",
+                           mime="text/csv", use_container_width=True)
 
-            for item in items:
-                prep_key = preparation_lookup.get(
-                    int(item["preparation_id"])
+# ------------------------- PRODUCTS -------------------------
+
+elif selected_page == "Products":
+    page_header("Products", "Manage products and selling prices. Past sales keep the price they were sold at.")
+    if not require_owner(user):
+        st.stop()
+
+    try:
+        categories = get_categories()
+        products = get_products()
+    except Exception as exc:
+        fail(f"Could not load products: {friendly_error(exc)}")
+        st.stop()
+
+    if not categories:
+        fail("No product categories are visible. Check the item_categories SELECT policy in Supabase.")
+        st.stop()
+
+    category_lookup = {c["category_id"]: c["category_name"] for c in categories}
+    category_name_to_id = {c["category_name"]: c["category_id"] for c in categories}
+
+    c1, c2 = st.columns(2)
+    c1.metric("Products", len(products))
+    c2.metric("Categories", len(categories))
+
+    with st.expander("Add a product"):
+        with st.form("add_product_form", clear_on_submit=True):
+            chosen_category = st.selectbox("Category", list(category_name_to_id.keys()))
+            item_name = st.text_input("Product name", placeholder="Example: Pork BBQ (Pork Skewers)")
+            price = st.number_input("Selling price (₱)", min_value=0.01, value=1.00, step=1.00, format="%.2f")
+            st.markdown("**Reference leftovers** (optional, for your own planning)")
+            busy_leftovers = st.number_input("Usual leftovers on a busy day", min_value=0, value=0, step=1)
+            usual_leftovers = st.number_input("Usual leftovers on a slow day", min_value=0, value=0, step=1)
+            status = st.text_input("Sales status", value="Regular",
+                                   placeholder="Regular, Always Sold Out, Moderate Leftover / Saved")
+            add_product = st.form_submit_button("Save product", type="primary", use_container_width=True)
+
+        if add_product:
+            if not item_name.strip():
+                warn("Enter a product name.")
+            elif any(str(p["item_description"]).strip().lower() == item_name.strip().lower()
+                     and int(p["category_id"]) == category_name_to_id[chosen_category] for p in products):
+                warn("That product already exists in this category.")
+            else:
+                try:
+                    category_id = category_name_to_id[chosen_category]
+                    next_id = max((int(p["product_id"]) for p in products if int(p["category_id"]) == category_id),
+                                  default=0) + 1
+                    db.table("products").insert({
+                        "product_id": next_id, "category_id": category_id,
+                        "item_description": item_name.strip(), "selling_price": price,
+                        "busy_day_leftovers_qty": int(busy_leftovers),
+                        "non_busy_day_leftovers_qty": int(usual_leftovers),
+                        "sales_status": status.strip() or "Regular",
+                    }).execute()
+                    flash("Product added.")
+                    st.rerun()
+                except Exception as exc:
+                    fail(f"Could not add the product: {friendly_error(exc)}")
+
+    st.subheader("Product list")
+    s1, s2 = st.columns(2)
+    search = s1.text_input("Search", placeholder="Type a product name")
+    chosen_filter = s2.selectbox("Category", ["All categories"] + list(category_lookup.values()))
+
+    filtered = list(products)
+    if search.strip():
+        filtered = [p for p in filtered if search.strip().lower() in (p.get("item_description") or "").lower()]
+    if chosen_filter != "All categories":
+        wanted = category_name_to_id[chosen_filter]
+        filtered = [p for p in filtered if int(p["category_id"]) == wanted]
+
+    if not filtered:
+        note("No products match your search.")
+    else:
+        st.dataframe(
+            [
+                {
+                    "Category": category_lookup.get(int(p["category_id"]), "Unknown"),
+                    "Product": p["item_description"],
+                    "Price": as_float(p["selling_price"]),
+                    "Status": p.get("sales_status") or "",
+                    "Busy-day leftovers": int(p.get("busy_day_leftovers_qty") or 0),
+                    "Slow-day leftovers": int(p.get("non_busy_day_leftovers_qty") or 0),
+                }
+                for p in sorted(filtered, key=lambda p: (category_lookup.get(int(p["category_id"]), ""), p["item_description"]))
+            ],
+            use_container_width=True, hide_index=True,
+            column_config={"Price": st.column_config.NumberColumn(format="₱%.2f")},
+        )
+    st.caption(f"Showing {len(filtered)} of {len(products)} products.")
+
+    st.subheader("Edit a product")
+    if not products:
+        note("No products to edit.")
+    else:
+        product_options = {
+            f'{p["item_description"]} · {category_lookup.get(int(p["category_id"]), "Unknown")}':
+                (int(p["category_id"]), int(p["product_id"]), p)
+            for p in sorted(products, key=lambda p: str(p["item_description"]).lower())
+        }
+        chosen_label = st.selectbox("Product", list(product_options.keys()))
+        cat_id, prod_id, chosen = product_options[chosen_label]
+
+        with st.form("edit_product_form"):
+            edit_name = st.text_input("Product name", value=chosen["item_description"])
+            edit_price = st.number_input("Selling price (₱)", min_value=0.01,
+                                         value=max(as_float(chosen["selling_price"]), 0.01),
+                                         step=1.00, format="%.2f")
+            edit_busy = st.number_input("Usual leftovers on a busy day", min_value=0, step=1,
+                                        value=int(chosen.get("busy_day_leftovers_qty") or 0))
+            edit_slow = st.number_input("Usual leftovers on a slow day", min_value=0, step=1,
+                                        value=int(chosen.get("non_busy_day_leftovers_qty") or 0))
+            edit_status = st.text_input("Sales status", value=chosen.get("sales_status") or "")
+            save_edit = st.form_submit_button("Save changes", type="primary", use_container_width=True)
+
+        if save_edit:
+            if not edit_name.strip():
+                warn("The product name cannot be empty.")
+            else:
+                try:
+                    db.table("products").update({
+                        "item_description": edit_name.strip(), "selling_price": edit_price,
+                        "busy_day_leftovers_qty": int(edit_busy),
+                        "non_busy_day_leftovers_qty": int(edit_slow),
+                        "sales_status": edit_status.strip(),
+                    }).eq("category_id", cat_id).eq("product_id", prod_id).execute()
+                    flash("Product updated.")
+                    st.rerun()
+                except Exception as exc:
+                    fail(f"Could not update the product: {friendly_error(exc)}")
+
+        picked = delete_panel(
+            "del_product", "Delete this product",
+            {f'{chosen["item_description"]}': (cat_id, prod_id)},
+            "Only products that were never prepared can be deleted. Otherwise your history would break.",
+        )
+        if picked:
+            try:
+                used = query_rows("preparations", "preparation_id", category_id=picked[0], product_id=picked[1])
+            except Exception as exc:
+                fail(f"Could not check this product: {friendly_error(exc)}")
+            else:
+                if used:
+                    fail(f"This product has {len(used)} preparation record(s), so it can't be deleted. "
+                         "Edit it instead.")
+                else:
+                    done, message = delete_row("products", {"category_id": picked[0], "product_id": picked[1]}, "the product")
+                    if done:
+                        flash("Product deleted.")
+                        st.rerun()
+                    else:
+                        fail(message)
+
+# ------------------------- USERS -------------------------
+
+elif selected_page == "User Management":
+    page_header("Users", "See who can sign in, set their role and turn accounts on or off.")
+    if not require_owner(user):
+        st.stop()
+
+    try:
+        profiles = query_rows("app_user", "user_id, username, role, full_name, is_active, created_at")
+    except Exception as exc:
+        fail(f"Could not load user profiles: {friendly_error(exc)}")
+        st.stop()
+
+    st.subheader("People")
+    if profiles:
+        st.dataframe(
+            [
+                {
+                    "Username": p["username"],
+                    "Name": p.get("full_name") or "",
+                    "Role": ROLE_LABELS.get(p["role"], str(p["role"]).capitalize()),
+                    "Status": "Active" if p["is_active"] else "Turned off",
+                }
+                for p in profiles
+            ],
+            use_container_width=True, hide_index=True,
+        )
+    else:
+        note("No profiles yet.")
+
+    if profiles:
+        st.subheader("Turn an account on or off")
+        options = {
+            f'{p["full_name"] or p["username"]} ({ROLE_LABELS.get(p["role"], p["role"])})': p
+            for p in profiles if str(p["user_id"]) != str(user["user_id"])
+        }
+        if options:
+            label = st.selectbox("Account", list(options.keys()))
+            selected_profile = options[label]
+            new_active = st.toggle("Account is active", value=bool(selected_profile["is_active"]),
+                                   key=f'active_{selected_profile["user_id"]}')
+            if st.button("Save status", key="save_status"):
+                try:
+                    db.table("app_user").update({"is_active": new_active}) \
+                        .eq("user_id", selected_profile["user_id"]).execute()
+                    flash("Account status updated.")
+                    st.rerun()
+                except Exception as exc:
+                    fail(f"Could not update the account: {friendly_error(exc)}")
+        else:
+            st.caption("There are no other accounts to manage.")
+
+    if SHOW_PROFILE_LINK:
+        with st.expander("Link a new login to a profile"):
+            st.caption(
+                "Logins are created in Supabase (Authentication → Users). After creating one, paste its "
+                "user ID here so that person can sign in. This page never creates logins or passwords."
+            )
+            with st.form("add_profile_form", clear_on_submit=True):
+                auth_uid = st.text_input("Supabase user ID", placeholder="Paste the ID from Supabase")
+                new_username = st.text_input("Username")
+                new_full_name = st.text_input("Full name")
+                new_role = st.selectbox("Role", ["cashier", "owner"], format_func=lambda r: ROLE_LABELS[r])
+                create_profile = st.form_submit_button("Link login to profile", type="primary")
+            if create_profile:
+                try:
+                    uid_text = str(uuid.UUID(auth_uid.strip()))
+                except ValueError:
+                    uid_text = None
+                if uid_text is None:
+                    warn("That is not a valid user ID. Copy it from Supabase → Authentication → Users.")
+                elif not new_username.strip():
+                    warn("Enter a username.")
+                elif any(str(p["user_id"]) == uid_text for p in profiles):
+                    warn("This login is already linked to a profile.")
+                else:
+                    try:
+                        db.table("app_user").insert({
+                            "user_id": uid_text, "username": new_username.strip(),
+                            "full_name": new_full_name.strip() or None,
+                            "role": new_role, "is_active": True,
+                        }).execute()
+                        flash("Profile linked. That person can sign in now.")
+                        st.rerun()
+                    except Exception as exc:
+                        fail(f"Could not link the profile: {friendly_error(exc)}")
+
+    removable = {
+        f'{p["full_name"] or p["username"]} ({ROLE_LABELS.get(p["role"], p["role"])})': p
+        for p in profiles if str(p["user_id"]) != str(user["user_id"])
+    }
+    if removable:
+        picked = delete_panel(
+            "del_profile", "Remove a profile", removable,
+            "Removes the SizzleLog profile only. Delete the login separately in Supabase. "
+            "People who recorded sales, expenses or stock can't be removed. Turn their account off instead.",
+        )
+        if picked:
+            uid = picked["user_id"]
+            try:
+                activity = (
+                    query_rows("sales", "sale_id", recorded_by=uid)
+                    + query_rows("expenses", "expense_id", recorded_by=uid)
+                    + query_rows("preparations", "preparation_id", recorded_by=uid)
+                    + query_rows("leftovers", "leftover_id", recorded_by=uid)
                 )
+            except Exception as exc:
+                fail(f"Could not check this profile: {friendly_error(exc)}")
+            else:
+                if activity:
+                    fail("This person has recorded business activity, so the profile can't be removed. Turn the account off instead.")
+                else:
+                    done, message = delete_row("app_user", {"user_id": uid}, "the profile")
+                    if done:
+                        flash("Profile removed.")
+                        st.rerun()
+                    else:
+                        fail(message)
 
-                product = products_map.get(prep_key, {}) if prep_key else {}
+# ------------------------- MY TRANSACTIONS (HELPER) -------------------------
 
-                name = product.get(
-                    "item_description",
-                    "Product no longer available",
-                )
+elif selected_page == "My Transactions":
+    page_header("My Transactions", "The sales you recorded.")
 
-                quantity = int(item["quantity_sold"])
-                price = as_float(item["unit_price"])
-                subtotal = quantity * price
-                total += subtotal
+    day = st.date_input("Business date", value=business_today(), key="my_tx_date")
+    try:
+        lines = get_sale_lines(day, day, cashier_id=user["user_id"])
+    except Exception as exc:
+        fail(f"Could not load your transactions: {friendly_error(exc)}")
+        st.stop()
 
-                detail_rows.append({
-                    "Product": name,
-                    "Quantity": quantity,
-                    "Unit Price": money(price),
-                    "Subtotal": money(subtotal),
-                })
+    if not lines:
+        note("You haven't recorded any sales on this date.")
+        st.stop()
 
-            with st.expander(f"Receipt #{sale_id} | {money(total)}"):
-                st.caption(
-                    f'Date: {sale.get("sale_datetime", "Unknown date")}'
-                )
+    receipts = {}
+    for l in lines:
+        r = receipts.setdefault(l["sale_id"], {"time": l["time"], "pieces": 0, "total": 0.0, "notes": l.get("notes", ""), "lines": []})
+        r["pieces"] += l["quantity"]
+        r["total"] += l["subtotal"]
+        r["lines"].append(l)
 
-                st.dataframe(
-                    detail_rows,
-                    use_container_width=True,
-                    hide_index=True,
-                )
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Transactions", f"{len(receipts):,}")
+    m2.metric("Pieces sold", f"{sum(r['pieces'] for r in receipts.values()):,}")
+    m3.metric("Total sales", money(sum(r["total"] for r in receipts.values())))
 
-                st.markdown(f"### Total: {money(total)}")
-                st.caption(
-                    f'Payment Method: {sale.get("payment_method") or "Cash"}'
-                )
+    def cash_and_change(text):
+        found = re.search(r"Cash received:\s*(-?₱[\d,\.]+);\s*Change:\s*(-?₱[\d,\.]+)", text or "")
+        return (found.group(1), found.group(2)) if found else ("", "")
 
+    ordered = sorted(receipts.items(), reverse=True)
+    st.subheader("Receipts")
+    st.dataframe(
+        [
+            {
+                "Receipt": sid, "Time": fmt_time(r["time"]), "Pieces": r["pieces"],
+                "Total": money(r["total"]),
+                "Cash received": cash_and_change(r["notes"])[0],
+                "Change": cash_and_change(r["notes"])[1],
+            }
+            for sid, r in ordered
+        ],
+        use_container_width=True, hide_index=True,
+    )
+
+    st.subheader("Receipt details")
+    labels = {f'#{sid} · {fmt_time(r["time"])} · {money(r["total"])}': sid for sid, r in ordered}
+    chosen = receipts[labels[st.selectbox("Receipt", list(labels.keys()))]]
+    st.dataframe(
+        [
+            {"Product": l["product"], "Qty": l["quantity"], "Price": money(l["unit_price"]), "Subtotal": money(l["subtotal"])}
+            for l in chosen["lines"]
+        ],
+        use_container_width=True, hide_index=True,
+    )
+    st.markdown(f"**Total: {money(chosen['total'])}**")
 
 
 else:
-    st.info("This page is not available for this account.")
-
+    note("This page is not available for this account.")
