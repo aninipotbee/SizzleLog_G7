@@ -1,6 +1,15 @@
+﻿# Environment variables
 .env
 .env.*
+!.env.example
+
+# Python virtual environments
 .venv/
 venv/
-.streamlit/
 __pycache__/
+
+# Streamlit
+.streamlit/
+
+# Supabase temporary files
+supabase/.temp/
