@@ -795,7 +795,7 @@ if st.session_state.get("selected_page") not in pages:
 # ------------------------- NAVIGATION -------------------------
 
 PAGE_TITLES = {
-    "Overview": "Overview",
+    "Home": "Home",
     "Preparation": "Prepare Stock",
     "Sales": "Sales" if role == "owner" else "Sales Counter",
     "Leftovers": "Close Stock",
