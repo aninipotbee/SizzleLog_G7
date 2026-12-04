@@ -10,11 +10,11 @@ SizzleLog is a barbecue business management system developed using Python, Strea
 
 | Name | Role | GitHub Username |
 |---|---|---|
-| Anilynn Pangca | Backend Lead and Frontend Lead | @aninipot |
-| Kent Ezra | Database Lead | @Kezrag21 |
-| Psalm Esther Nissi Waslo | Design Documenter and Database/Code Contributor | @Sammy143 |
+| Anilynn Pangca | Backend Lead and Frontend Lead | @aninipotbee |
+| Kent Ezra | Database Lead | @Kezrah21 |
+| Psalm Esther Nissi Waslo | Design Documenter and Database/Code Contributor | @Sammyy143 |
 | Jenica Vallente | Paper Lead, QA Tester, and Code Contributor | @Jenicagem22 |
-| Daisy Mantalaba | Documentation Reviewer | @Dc |
+| Daisy Mantalaba | Documentation Reviewer | No GitHub account |
 
 ## Setup and Running Locally
 
@@ -111,49 +111,62 @@ Use the following accounts to access the application:
 | Role | Email | Password |
 |---|---|---|
 | Owner | demoowner1@sizzlelog.com | owner1 |
-| Cashier | demohelper1@sizzlelog.com | worker1 |
+| Helper | demohelper1@sizzlelog.com | worker1 |
 
 ### Account Permissions
 
 **Owner**
 - Access the dashboard and business overview.
-- Manage stock preparation and leftovers.
+- Manage daily stock preparation and closing.
 - View and manage sales.
 - Manage expenses and products.
+- Generate business reports.
 - Manage user accounts.
 
-**Cashier**
+**Helper**
 - Access the sales counter.
 - Process customer transactions.
+- Issue customer receipts.
+- End sales for the day.
 - View personal transaction records.
 
 ## Features
 
-- **Dashboard:** Displays an overview of business operations.
-- **Sales Management:** Records customer transactions and sales.
-- **Preparation Management:** Tracks daily product preparation.
-- **Leftovers Management:** Records remaining stock.
-- **Expense Management:** Tracks business expenses and categories.
-- **Product Management:** Manages products, categories, and prices.
-- **User Management:** Allows the owner to manage application users and roles.
-- **Role-Based Access:** Separates owner and cashier permissions.
+- **Dashboard:** Displays an overview of daily business operations, sales, expenses, and stock status.
+- **Sales Management:** Records customer transactions, calculates change, and generates receipts.
+- **Preparation Management:** Tracks daily product preparation and suggested quantities.
+- **Leftovers Management:** Records remaining stock and tracks unsold products.
+- **Expense Management:** Tracks business expenses and expense categories.
+- **Reports Management:** Generates sales, expense, and net earnings summaries, tracks product performance, and supports CSV downloads.
+- **Product Management:** Manages products, categories, selling prices, and sales status.
+- **User Management:** Allows the owner to manage user accounts and roles.
+- **Role-Based Access:** Separates Owner and Helper permissions.
 
 ## Project Structure
 
 ```text
 SizzleLog_G7/
 │
-├── app.py
-├── requirements.txt
-├── .env.example
-├── .gitignore
+├── .streamlit/
+│   └── config.toml
 │
 ├── assets/
+│   ├── 1.jpg
+│   ├── 1login-bg.jpg
+│   ├── hero_bbq.jpg
+│   ├── login-bg.jpg
+│   ├── logo.png
 │   └── style.css
 │
 ├── database/
 │   └── schema.sql
 │
+├── .env.example
+├── .gitignore
+├── app.py
+├── app_backup.py
+├── check_contrast.py
+├── requirements.txt
 └── README.md
 ```
 
