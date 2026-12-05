@@ -11,7 +11,7 @@ SizzleLog is a barbecue business management system developed using Python, Strea
 | Name | Role | GitHub Username |
 |---|---|---|
 | Anilynn Pangca | Backend Lead and Frontend Lead | @aninipotbee |
-| Kent Ezra | Database Lead | @Kezrah21 |
+| Kent Sungahid | Database Lead | @Kezrah21 |
 | Psalm Esther Nissi Waslo | Design Documenter and Database/Code Contributor | @Sammyy143 |
 | Jenica Vallente | Paper Lead, QA Tester, and Code Contributor | @Jenicagem22 |
 | Daisy Mantalaba | Documentation Reviewer | No GitHub account |
